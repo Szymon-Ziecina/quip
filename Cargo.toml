@@ -5,6 +5,14 @@ edition = "2024"
 description = "A tiny AI bar for one laptop"
 publish = false
 
+[[bin]]
+name = "quip"
+path = "src/main.rs"
+
+[[bin]]
+name = "quip-daemon"
+path = "src/daemon/main.rs"
+
 [dependencies]
 gdk4-wayland = { version = "0.11.5", features = ["wayland_crate"] }
 glib-unix = "0.22.8"

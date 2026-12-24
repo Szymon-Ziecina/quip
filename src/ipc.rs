@@ -1,3 +1,4 @@
+#![allow(dead_code)] // each of the two programs uses its own half
 //! The small socket between `quip toggle` and the daemon. No GTK in here.
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -20,8 +21,9 @@ pub fn send(word: &str) -> bool {
 /// Start the daemon on its own, so it outlives whoever pressed the key.
 pub fn start_daemon(show: bool) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
-    let mut c = Command::new(std::env::current_exe()?);
-    c.arg("daemon").current_dir("/").process_group(0);
+    // It is installed right beside this program.
+    let mut c = Command::new(std::env::current_exe()?.with_file_name("quip-daemon"));
+    c.current_dir("/").process_group(0);
     if show {
         c.arg("--show");
     }

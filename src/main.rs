@@ -1,29 +1,26 @@
-mod anim;
-mod card;
-mod daemon;
-mod grab;
+//! What the key runs. Kept apart from the daemon because loading GTK alone takes 35 ms, and this needs 1.
 mod ipc;
-mod prefix;
-mod theme;
 
 const HELP: &str = "quip toggle | show | hide | quit    talk to the running bar
-quip daemon [--show]                start it, hidden unless --show";
+quip daemon                         start it, hidden";
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("daemon") => daemon::run(args.iter().any(|a| a == "--show")),
-        Some(word @ ("toggle" | "show")) => {
-            if !ipc::send(word)
-                && let Err(e) = ipc::start_daemon(true)
-            {
-                eprintln!("quip: cannot start: {e}");
-                std::process::exit(1);
-            }
-        }
-        Some(word @ ("hide" | "quit")) => {
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    let started = match arg.as_str() {
+        "daemon" => ipc::start_daemon(false),
+        word @ ("toggle" | "show") if !ipc::send(word) => ipc::start_daemon(true),
+        "toggle" | "show" => Ok(()),
+        word @ ("hide" | "quit") => {
             ipc::send(word);
+            Ok(())
         }
-        _ => println!("{HELP}"),
+        _ => {
+            println!("{HELP}");
+            Ok(())
+        }
+    };
+    if let Err(e) = started {
+        eprintln!("quip: cannot start quip-daemon: {e}");
+        std::process::exit(1);
     }
 }
