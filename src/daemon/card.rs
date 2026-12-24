@@ -526,6 +526,10 @@ impl Card {
         self.imp().set_mode(Mode::Ask);
     }
 
+    pub fn has_prefix(&self) -> bool {
+        self.imp().mode.get() != Mode::Ask
+    }
+
     /// Backspace at the very start takes the prefix away. Returns false if there was nothing to do.
     pub fn drop_prefix(&self) -> bool {
         let me = self.imp();

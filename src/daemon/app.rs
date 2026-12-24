@@ -126,9 +126,13 @@ impl App {
 
     fn key(&self, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
         match key {
+            // One step back at a time: from a prefix to normal chat, then away.
             gdk::Key::Escape => {
+                let prefixed = self.card.has_prefix();
                 self.card.clear();
-                self.hide();
+                if !prefixed {
+                    self.hide();
+                }
             }
             gdk::Key::BackSpace if self.card.drop_prefix() => {}
             // Nothing to send to yet. Shift + Enter still makes a new line.
