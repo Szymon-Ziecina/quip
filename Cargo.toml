@@ -1,0 +1,30 @@
+[package]
+name = "quip"
+version = "0.1.0"
+edition = "2024"
+description = "A tiny AI bar for one laptop"
+publish = false
+
+[dependencies]
+gdk4-wayland = { version = "0.11.5", features = ["wayland_crate"] }
+glib-unix = "0.22.8"
+gtk4 = { version = "0.11", features = ["v4_18"] }
+gtk4-layer-shell = "0.9"
+serde_json = "1"
+# dlopen: linking libwayland directly would load it before gtk4-layer-shell, which then stops working
+wayland-client = { version = "0.31", features = ["dlopen"] }
+wayland-protocols-hyprland = { version = "1.2.0", features = ["client"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# For trying things out: cargo build --profile quick
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

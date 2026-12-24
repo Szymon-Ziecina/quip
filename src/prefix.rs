@@ -1,0 +1,64 @@
+//! What the first character means.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Ask,
+    Laptop,
+    Quip,
+    Search,
+    Calc,
+    Shell,
+}
+
+impl Mode {
+    pub fn from_prefix(c: char) -> Option<Self> {
+        Some(match c {
+            '>' => Self::Laptop,
+            ':' => Self::Quip,
+            '?' => Self::Search,
+            '=' => Self::Calc,
+            '$' => Self::Shell,
+            _ => return None,
+        })
+    }
+
+    /// Quiet text in the empty input.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask anything",
+            Self::Laptop => "Do something",
+            Self::Quip => "Quip",
+            Self::Search => "Search the web",
+            Self::Calc => "Calculate",
+            Self::Shell => "Run in the shell",
+        }
+    }
+
+    /// The sign shown in front of the input.
+    pub fn sign(self) -> &'static str {
+        match self {
+            Self::Ask => "❯",
+            Self::Laptop => ">",
+            Self::Quip => ":",
+            Self::Search => "?",
+            Self::Calc => "=",
+            Self::Shell => "$",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_prefix_becomes_its_own_sign() {
+        for c in ['>', ':', '?', '=', '$'] {
+            assert_eq!(Mode::from_prefix(c).unwrap().sign(), c.to_string());
+        }
+        for c in ['a', '\\', ' ', '❯'] {
+            assert!(Mode::from_prefix(c).is_none());
+        }
+    }
+}

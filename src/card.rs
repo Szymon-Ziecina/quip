@@ -1,0 +1,555 @@
+//! The card: one widget that draws the shape, the prompt and the cursor itself, and runs every animation.
+//!
+//! The surface around it never changes size. Only the card inside it grows, moves and fades.
+use crate::anim::{self, Anim};
+use crate::prefix::Mode;
+use crate::theme::Theme;
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+use gtk4::{gdk, glib, graphene, gsk, pango};
+use std::cell::{Cell, OnceCell, RefCell};
+
+pub const WIDTH: i32 = 460;
+pub const BAR: i32 = 52;
+/// Distance to the right and bottom screen edges.
+pub const MARGIN: i32 = 26;
+/// Room around the card for the spring's overshoot.
+const SPARE: i32 = 14;
+const RADIUS: f32 = 26.0;
+const RISE: f64 = 24.0;
+const SHRINK: f64 = 0.04;
+/// Left edge of the prompt, and of the text after it.
+const SIGN_X: i32 = 20;
+const TEXT_X: i32 = 40;
+const FONT: &str = "JetBrainsMono Nerd Font";
+/// Six lines, then the input scrolls.
+const INPUT_MAX: &str = "0\n0\n0\n0\n0\n0";
+const BLINK_HOLD: u64 = 560;
+/// Stop blinking (and drawing) when nobody has typed for a while.
+const BLINKS: u32 = 16;
+
+mod imp {
+    use super::*;
+
+    pub struct Card {
+        pub scroll: gtk4::ScrolledWindow,
+        pub text: gtk4::TextView,
+        pub mode: Cell<Mode>,
+        old_mode: Cell<Mode>,
+        sign: Cell<Anim>,
+        /// 0 = away, 1 = in place. Position overshoots, so opacity has its own value.
+        place: Cell<Anim>,
+        alpha: Cell<Anim>,
+        bar: Cell<Anim>,
+        cursor_x: Cell<Anim>,
+        cursor_y: Cell<Anim>,
+        blink: Cell<Anim>,
+        blink_timer: RefCell<Option<glib::SourceId>>,
+        blinks_left: Cell<u32>,
+        hint: Cell<Anim>,
+        old_theme: Cell<Theme>,
+        theme: Cell<Theme>,
+        fade: Cell<Anim>,
+        ticking: Cell<bool>,
+        /// Set on show: the animation starts with the first frame, not while the surface is still being made.
+        waiting: Cell<bool>,
+        pub shown: Cell<bool>,
+        pub on_gone: OnceCell<Box<dyn Fn()>>,
+    }
+
+    impl Default for Card {
+        fn default() -> Self {
+            Self {
+                scroll: gtk4::ScrolledWindow::new(),
+                text: gtk4::TextView::new(),
+                mode: Cell::default(),
+                old_mode: Cell::default(),
+                sign: Cell::new(Anim::new(1.0)),
+                place: Cell::new(Anim::new(0.0)),
+                alpha: Cell::new(Anim::new(0.0)),
+                bar: Cell::new(Anim::new(BAR as f64)),
+                cursor_x: Cell::new(Anim::new(0.0)),
+                cursor_y: Cell::new(Anim::new(0.0)),
+                blink: Cell::new(Anim::new(1.0)),
+                blink_timer: RefCell::default(),
+                blinks_left: Cell::new(0),
+                hint: Cell::new(Anim::new(1.0)),
+                old_theme: Cell::default(),
+                theme: Cell::default(),
+                fade: Cell::new(Anim::new(1.0)),
+                ticking: Cell::new(false),
+                waiting: Cell::new(false),
+                shown: Cell::new(false),
+                on_gone: OnceCell::new(),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Card {
+        const NAME: &'static str = "QuipCard";
+        type Type = super::Card;
+        type ParentType = gtk4::Widget;
+    }
+
+    impl ObjectImpl for Card {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            self.text.set_wrap_mode(gtk4::WrapMode::WordChar);
+            self.text.set_accepts_tab(false);
+            self.scroll.set_child(Some(&self.text));
+            self.scroll.set_propagate_natural_height(true);
+            self.scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::External);
+            self.scroll.set_max_content_height(self.layout(INPUT_MAX).pixel_size().1);
+            self.scroll.set_parent(&*obj);
+
+            let buffer = self.text.buffer();
+            buffer.connect_changed(glib::clone!(#[weak] obj, move |b| obj.imp().edited(b)));
+            buffer.connect_cursor_position_notify(glib::clone!(#[weak] obj, move |_| obj.imp().wake_cursor()));
+        }
+
+        fn dispose(&self) {
+            self.scroll.unparent();
+        }
+    }
+
+    impl WidgetImpl for Card {
+        fn measure(&self, o: gtk4::Orientation, _: i32) -> (i32, i32, i32, i32) {
+            let size = match o {
+                gtk4::Orientation::Horizontal => WIDTH + MARGIN + SPARE,
+                _ => self.max_height() + MARGIN + SPARE * 2,
+            };
+            (size, size, -1, -1)
+        }
+
+        fn size_allocate(&self, w: i32, h: i32, _: i32) {
+            let now = self.now();
+            let (_, tall, _, _) = self.scroll.measure(gtk4::Orientation::Vertical, WIDTH - TEXT_X - SIGN_X);
+            let line = self.line_height();
+            let pad = (BAR - line) as f64 / 2.0;
+            let wanted = (tall.max(line) as f64 + pad * 2.0).max(BAR as f64);
+            if wanted != self.bar.get().target() {
+                self.go(&self.bar, wanted, anim::DEFAULT_SPATIAL);
+                self.update_input_region(w, h, wanted);
+            }
+            let top = (h - MARGIN) as f64 - self.bar.get().at(now) + pad;
+            let at = graphene::Point::new((w - MARGIN - WIDTH + TEXT_X) as f32, top as f32);
+            self.scroll.allocate(
+                WIDTH - TEXT_X - SIGN_X,
+                tall.max(line),
+                -1,
+                Some(gsk::Transform::new().translate(&at)),
+            );
+            // Everything fits, but GTK had already scrolled to the cursor before the bar grew.
+            if tall < self.scroll.max_content_height() {
+                self.scroll.vadjustment().set_value(0.0);
+            }
+        }
+
+        fn snapshot(&self, snap: &gtk4::Snapshot) {
+            let now = self.now();
+            let alpha = self.alpha.get().at(now).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                return;
+            }
+            let obj = self.obj();
+            let theme = self.theme_now(now);
+            let place = self.place.get().at(now);
+            let (w, h) = (obj.width() as f32, obj.height() as f32);
+            let bar = self.bar.get().at(now) as f32;
+            let (left, bottom) = (w - (MARGIN + WIDTH) as f32, h - MARGIN as f32);
+            let rect = graphene::Rect::new(left, bottom - bar, WIDTH as f32, bar);
+
+            snap.save();
+            snap.push_opacity(alpha);
+            // Rise and scale around the middle of the bottom edge.
+            let scale = (1.0 - SHRINK * (1.0 - place)) as f32;
+            let middle = left + WIDTH as f32 / 2.0;
+            snap.translate(&graphene::Point::new(middle, bottom + (RISE * (1.0 - place)) as f32));
+            snap.scale(scale, scale);
+            snap.translate(&graphene::Point::new(-middle, -bottom));
+
+            snap.push_rounded_clip(&gsk::RoundedRect::from_rect(rect, RADIUS));
+            snap.append_color(&theme.card, &rect);
+            let line = self.line_height() as f32;
+            let first = bottom - bar + (BAR as f32 - line) / 2.0;
+            self.draw_sign(snap, &theme, left + SIGN_X as f32, first, now);
+            self.draw_input(snap, &theme, left + TEXT_X as f32, first, now);
+            snap.pop();
+
+            snap.pop();
+            snap.restore();
+        }
+    }
+
+    impl Card {
+        fn draw_sign(&self, snap: &gtk4::Snapshot, theme: &Theme, x: f32, y: f32, now: i64) {
+            let t = self.sign.get().at(now) as f32;
+            let sign = |mode: Mode, alpha: f32, dy: f32| {
+                if alpha > 0.0 {
+                    snap.save();
+                    snap.translate(&graphene::Point::new(x, y + dy));
+                    snap.append_layout(&self.layout(mode.sign()), &theme.accent.with_alpha(alpha));
+                    snap.restore();
+                }
+            };
+            sign(self.old_mode.get(), 1.0 - t, -5.0 * t);
+            sign(self.mode.get(), t, 5.0 * (1.0 - t));
+        }
+
+        fn draw_input(&self, snap: &gtk4::Snapshot, theme: &Theme, x: f32, y: f32, now: i64) {
+            let obj = self.obj();
+            let buffer = self.text.buffer();
+            let cell = self.cell_width();
+
+            let hint = self.hint.get().at(now) as f32;
+            if hint > 0.0 && buffer.char_count() == 0 {
+                snap.save();
+                snap.translate(&graphene::Point::new(x + cell + 5.0, y));
+                snap.append_layout(&self.layout(self.mode.get().hint()), &theme.quiet.with_alpha(hint * 0.6));
+                snap.restore();
+            }
+
+            // Where the cursor belongs, relative to the text view.
+            let (spot, _) = self.text.cursor_locations(None);
+            let (cx, cy) = self.text.buffer_to_window_coords(gtk4::TextWindowType::Widget, spot.x(), spot.y());
+            for (value, to) in [(&self.cursor_x, cx as f64), (&self.cursor_y, cy as f64)] {
+                if value.get().target() != to {
+                    self.go(value, to, anim::FAST_EFFECTS);
+                }
+            }
+
+            if buffer.has_selection() {
+                obj.snapshot_child(&self.scroll, snap);
+                return;
+            }
+            let block = graphene::Rect::new(
+                x + self.cursor_x.get().at(now) as f32,
+                y + self.cursor_y.get().at(now) as f32,
+                cell,
+                spot.height() as f32,
+            );
+            let block = gsk::RoundedRect::from_rect(block, 2.0);
+            let shine = self.blink.get().at(now) as f32;
+            snap.push_rounded_clip(&block);
+            snap.append_color(&theme.accent.with_alpha(shine), block.bounds());
+            snap.pop();
+            obj.snapshot_child(&self.scroll, snap);
+            // The letters under the block, once more in the colour that belongs on the accent.
+            if shine > 0.0 && buffer.char_count() > 0 {
+                let c = theme.on_accent;
+                let mut only_alpha = [0.0; 16];
+                only_alpha[15] = 1.0;
+                snap.push_rounded_clip(&block);
+                snap.push_opacity(shine as f64);
+                snap.push_color_matrix(
+                    &graphene::Matrix::from_float(only_alpha),
+                    &graphene::Vec4::new(c.red(), c.green(), c.blue(), 0.0),
+                );
+                obj.snapshot_child(&self.scroll, snap);
+                snap.pop();
+                snap.pop();
+                snap.pop();
+            }
+        }
+
+        fn layout(&self, text: &str) -> pango::Layout {
+            let layout = self.text.create_pango_layout(Some(text));
+            let mut font = pango::FontDescription::from_string(FONT);
+            font.set_absolute_size(13.0 * pango::SCALE as f64);
+            layout.set_font_description(Some(&font));
+            layout
+        }
+
+        pub fn line_height(&self) -> i32 {
+            self.layout("0").pixel_size().1
+        }
+
+        fn cell_width(&self) -> f32 {
+            self.layout("0").size().0 as f32 / pango::SCALE as f32
+        }
+
+        pub fn max_height(&self) -> i32 {
+            // 60% of the shortest screen, so the surface fits on any of them.
+            let shortest = gdk::Display::default()
+                .map(|d| d.monitors())
+                .and_then(|m| m.iter::<gdk::Monitor>().flatten().map(|m| m.geometry().height()).min())
+                .unwrap_or(1300);
+            shortest * 6 / 10
+        }
+
+        /// Clicks beside the card must reach whatever is under it.
+        fn update_input_region(&self, w: i32, h: i32, height: f64) {
+            if let Some(surface) = self.obj().native().and_then(|n| n.surface()) {
+                let height = height.ceil() as i32;
+                let card = gtk4::cairo::RectangleInt::new(w - MARGIN - WIDTH, h - MARGIN - height, WIDTH, height);
+                surface.set_input_region(Some(&gtk4::cairo::Region::create_rectangle(&card)));
+            }
+        }
+
+        pub fn refresh_input_region(&self) {
+            let obj = self.obj();
+            self.update_input_region(obj.width(), obj.height(), self.bar.get().target());
+        }
+
+        // ---- text ----
+
+        fn edited(&self, buffer: &gtk4::TextBuffer) {
+            if self.mode.get() == Mode::Ask {
+                let mut end = buffer.start_iter();
+                let first = end.char();
+                if let Some(mode) = Mode::from_prefix(first) {
+                    end.forward_char();
+                    self.set_mode(mode);
+                    // This emits "changed" again, which takes care of the rest.
+                    buffer.delete(&mut buffer.start_iter(), &mut end);
+                    return;
+                }
+            }
+            if buffer.char_count() > 0 {
+                self.hint.set(Anim::new(0.0));
+            } else {
+                self.go(&self.hint, 1.0, anim::DEFAULT_EFFECTS);
+            }
+            self.wake_cursor();
+            self.obj().queue_resize();
+        }
+
+        pub fn set_mode(&self, mode: Mode) {
+            if mode == self.mode.get() {
+                return;
+            }
+            self.old_mode.set(self.mode.replace(mode));
+            self.sign.set(Anim::new(0.0));
+            self.go(&self.sign, 1.0, anim::FAST_EFFECTS);
+            self.hint.set(Anim::new(0.0));
+            self.go(&self.hint, 1.0, anim::DEFAULT_EFFECTS);
+            self.wake_cursor();
+        }
+
+        // ---- cursor ----
+
+        /// Solid while typing, then a soft blink.
+        pub fn wake_cursor(&self) {
+            self.stop_blinking();
+            self.go(&self.blink, 1.0, anim::FAST_EFFECTS);
+            self.blinks_left.set(BLINKS);
+            if self.shown.get() && self.motion() {
+                self.blink_later();
+            }
+            self.obj().queue_draw();
+        }
+
+        pub fn stop_blinking(&self) {
+            if let Some(id) = self.blink_timer.take() {
+                id.remove();
+            }
+        }
+
+        fn blink_later(&self) {
+            let obj = self.obj();
+            let id = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(BLINK_HOLD),
+                glib::clone!(#[weak] obj, move || {
+                    let me = obj.imp();
+                    me.blink_timer.take();
+                    let lit = me.blink.get().target() > 0.5;
+                    if lit && me.blinks_left.get() == 0 {
+                        return;
+                    }
+                    me.blinks_left.set(me.blinks_left.get().saturating_sub(1));
+                    me.go(&me.blink, if lit { 0.12 } else { 1.0 }, anim::DEFAULT_EFFECTS);
+                    me.blink_later();
+                }),
+            );
+            self.blink_timer.replace(Some(id));
+        }
+
+        // ---- animation ----
+
+        fn motion(&self) -> bool {
+            self.obj().settings().is_gtk_enable_animations()
+        }
+
+        fn now(&self) -> i64 {
+            self.obj().frame_clock().map_or_else(glib::monotonic_time, |c| c.frame_time())
+        }
+
+        fn go(&self, value: &Cell<Anim>, to: f64, curve: anim::Curve) {
+            let mut a = value.get();
+            if self.motion() {
+                // The frame clock stands still between animations, so start from the real time.
+                a.go(to, curve, glib::monotonic_time().max(self.now()));
+            } else {
+                a.jump(to);
+            }
+            value.set(a);
+            self.tick();
+        }
+
+        fn all(&self) -> [&Cell<Anim>; 9] {
+            [
+                &self.sign, &self.place, &self.alpha, &self.bar, &self.cursor_x, &self.cursor_y, &self.blink,
+                &self.hint, &self.fade,
+            ]
+        }
+
+        /// Draw frames for as long as something moves, and not one more.
+        fn tick(&self) {
+            let obj = self.obj();
+            obj.queue_draw();
+            if self.ticking.replace(true) {
+                return;
+            }
+            obj.add_tick_callback(|obj, clock| {
+                let me = obj.imp();
+                let now = clock.frame_time();
+                if me.waiting.replace(false) {
+                    me.enter(now);
+                }
+                let resizing = me.bar.get().moving();
+                let mut moving = false;
+                for value in me.all() {
+                    let mut a = value.get();
+                    moving |= a.settle(now);
+                    value.set(a);
+                }
+                if resizing {
+                    obj.queue_allocate();
+                }
+                obj.queue_draw();
+                if moving {
+                    return glib::ControlFlow::Continue;
+                }
+                me.ticking.set(false);
+                if !me.shown.get()
+                    && let Some(gone) = me.on_gone.get()
+                {
+                    gone();
+                }
+                glib::ControlFlow::Break
+            });
+        }
+
+        fn enter(&self, now: i64) {
+            // One frame ahead, so that the very first frame already shows something.
+            let start = now - 8_333;
+            for (value, curve) in [(&self.place, anim::FAST_SPATIAL), (&self.alpha, anim::DEFAULT_EFFECTS)] {
+                let mut a = value.get();
+                if self.motion() { a.go(1.0, curve, start) } else { a.jump(1.0) }
+                value.set(a);
+            }
+        }
+
+        pub fn show(&self, fresh: bool) {
+            self.shown.set(true);
+            if fresh {
+                self.waiting.set(true);
+                self.tick();
+            } else {
+                self.go(&self.place, 1.0, anim::FAST_SPATIAL);
+                self.go(&self.alpha, 1.0, anim::DEFAULT_EFFECTS);
+            }
+            self.wake_cursor();
+        }
+
+        pub fn hide(&self) {
+            self.shown.set(false);
+            self.waiting.set(false);
+            self.stop_blinking();
+            self.go(&self.place, 0.0, anim::LEAVING);
+            self.go(&self.alpha, 0.0, anim::LEAVING);
+        }
+
+        // ---- colours ----
+
+        fn theme_now(&self, now: i64) -> Theme {
+            Theme::mix(&self.old_theme.get(), &self.theme.get(), self.fade.get().at(now))
+        }
+
+        pub fn set_theme(&self, theme: Theme) {
+            if theme == self.theme.get() {
+                return;
+            }
+            self.old_theme.set(self.theme_now(glib::monotonic_time()));
+            self.theme.set(theme);
+            self.fade.set(Anim::new(0.0));
+            if self.shown.get() {
+                self.go(&self.fade, 1.0, anim::THEME);
+            } else {
+                self.fade.set(Anim::new(1.0));
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Card(ObjectSubclass<imp::Card>)
+        @extends gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+}
+
+impl Card {
+    pub fn new() -> Self {
+        glib::Object::new()
+    }
+
+    pub fn on_gone(&self, f: impl Fn() + 'static) {
+        let _ = self.imp().on_gone.set(Box::new(f));
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.imp().shown.get()
+    }
+
+    /// `fresh`: the surface is only now being made.
+    pub fn show_card(&self, fresh: bool) {
+        self.imp().show(fresh);
+        self.imp().text.grab_focus();
+    }
+
+    pub fn hide_card(&self) {
+        self.imp().hide();
+    }
+
+    pub fn set_theme(&self, theme: Theme) {
+        self.imp().set_theme(theme);
+    }
+
+    pub fn refresh_input_region(&self) {
+        self.imp().refresh_input_region();
+    }
+
+    pub fn clear(&self) {
+        self.imp().text.buffer().set_text("");
+        self.imp().set_mode(Mode::Ask);
+    }
+
+    /// Backspace at the very start takes the prefix away. Returns false if there was nothing to do.
+    pub fn drop_prefix(&self) -> bool {
+        let me = self.imp();
+        let buffer = me.text.buffer();
+        if me.mode.get() == Mode::Ask || buffer.cursor_position() != 0 || buffer.has_selection() {
+            return false;
+        }
+        me.set_mode(Mode::Ask);
+        true
+    }
+}
+
+/// Styles for the parts GTK draws itself.
+pub fn css(t: &Theme) -> String {
+    format!(
+        "window.quip, window.quip scrolledwindow, window.quip textview, window.quip textview text {{
+            background: none; box-shadow: none; border: none; outline: none; padding: 0; margin: 0; min-height: 0;
+        }}
+        window.quip textview {{
+            font-family: \"{FONT}\"; font-size: 13px; color: {text}; caret-color: transparent;
+            transition: color 400ms cubic-bezier(0.34, 0.80, 0.34, 1);
+        }}
+        window.quip textview text selection {{ background-color: alpha({accent}, 0.3); color: {text}; }}",
+        text = t.text,
+        accent = t.accent,
+    )
+}
