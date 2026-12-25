@@ -1,6 +1,8 @@
 //! The daemon: owns the window and talks to the assistant.
 
 mod animation;
+mod api;
+mod api_key;
 mod app;
 mod assistant;
 mod calc;
@@ -11,6 +13,7 @@ mod focus_grab;
 mod fuzzy;
 mod help;
 mod history;
+mod hotkey;
 #[path = "../ipc.rs"]
 mod ipc;
 mod line_reader;

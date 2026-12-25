@@ -1,7 +1,10 @@
-//! Runs Claude Code as a subprocess, one per conversation.
+//! The conversation with the AI, through Claude Code or an API.
 //!
-//! The process gets no tools (except web search for [`Profile::Web`]) and ignores the user's Claude Code settings.
-use crate::{config, help, line_reader};
+//! Claude Code runs as one subprocess per conversation. It gets no tools (except web search for [`Profile::Web`]) and
+//! ignores the user's Claude Code settings. For the APIs, the conversation is kept here and every question is a request
+//! of its own, see [`api`](crate::api).
+use crate::config::Provider;
+use crate::{api, api_key, config, help, line_reader};
 use gtk4::glib::{self, ControlFlow};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -20,15 +23,10 @@ pub enum Profile {
     Deep,
 }
 
-impl Profile {
-    pub fn model(self) -> String {
-        let c = config::get();
-        if self == Self::Deep { c.deep_model.clone() } else { c.model.clone() }
-    }
-}
-
 /// A request fails after this long without any output.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// A local AI may first have to load a large model.
+const LOCAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -40,15 +38,29 @@ pub enum Event {
     Failed(String),
 }
 
+/// Claude Code, or a single API request.
 struct Process {
     child: Child,
     input: UnixStream,
     source: Option<glib::SourceId>,
 }
 
+/// The conversation with an API.
+#[derive(Default)]
+struct Chat {
+    messages: Vec<Value>,
+    /// The answer received so far.
+    answer: String,
+    /// The model in use, once known.
+    model: String,
+}
+
 pub struct Assistant {
     pub profile: Profile,
+    /// Who the current conversation is with.
+    provider: Cell<Provider>,
     process: RefCell<Option<Process>>,
+    chat: RefCell<Chat>,
     busy: Cell<bool>,
     /// Identifies the current process, so that late output of a previous one is ignored.
     generation: Cell<u32>,
@@ -60,7 +72,9 @@ impl Assistant {
     pub fn new(profile: Profile, on_event: impl Fn(Event) + 'static) -> Rc<Self> {
         Rc::new(Self {
             profile,
+            provider: Cell::new(Provider::Claude),
             process: RefCell::default(),
+            chat: RefCell::default(),
             busy: Cell::new(false),
             generation: Cell::new(0),
             last_activity: Cell::new(Instant::now()),
@@ -72,13 +86,28 @@ impl Assistant {
         self.busy.get()
     }
 
+    /// Whether there is a conversation that the next question continues.
     pub fn is_running(&self) -> bool {
-        self.process.borrow().is_some()
+        match self.provider.get() {
+            Provider::Claude => self.process.borrow().is_some(),
+            _ => !self.chat.borrow().messages.is_empty(),
+        }
     }
 
-    /// Starts the process if it isn't running. Doing this before the first question reduces its latency.
+    /// The name of the model that answers.
+    pub fn model(&self) -> String {
+        let used = self.chat.borrow().model.clone();
+        if used.is_empty() { config::get().active_model(self.profile == Profile::Deep).into() } else { used }
+    }
+
+    /// Starts Claude Code if it is used and isn't running. Doing this before the first question reduces its latency.
     pub fn start(self: &Rc<Self>) -> std::io::Result<()> {
-        if self.process.borrow().is_some() {
+        let provider = config::get().provider;
+        if provider != self.provider.get() {
+            self.shutdown();
+            self.provider.set(provider);
+        }
+        if provider != Provider::Claude || self.process.borrow().is_some() {
             return Ok(());
         }
         let (output, theirs) = UnixStream::pair()?;
@@ -88,7 +117,7 @@ impl Assistant {
         c.args([
             "-p",
             "--model",
-            &self.profile.model(),
+            &self.model(),
             "--system-prompt",
             &help::system_prompt(),
             "--setting-sources",
@@ -161,16 +190,177 @@ impl Assistant {
 
     pub fn ask(self: &Rc<Self>, question: &str) {
         let started = self.start();
+        if self.provider.get() != Provider::Claude {
+            return self.ask_api(question);
+        }
         self.busy.set(true);
         self.last_activity.set(Instant::now());
         self.start_watchdog();
         let message = json!({"type": "user", "message": {"role": "user", "content": question}});
         if started.is_err() {
-            self.emit(Event::Failed("Can't start Claude Code. Check that it works in a terminal: claude".into()));
+            self.emit(Event::Failed(
+                "Can't start Claude Code. Check that it works in a terminal: claude. Or choose another AI with :ai."
+                    .into(),
+            ));
         } else if !self.send(message) {
             self.shutdown();
             self.emit(Event::Failed("The assistant had stopped. Ask again to restart it.".into()));
         }
+    }
+
+    // --- APIs ---
+
+    fn ask_api(self: &Rc<Self>, question: &str) {
+        self.end_process();
+        self.busy.set(true);
+        self.last_activity.set(Instant::now());
+        self.start_watchdog();
+        let config = config::get();
+        {
+            let mut chat = self.chat.borrow_mut();
+            chat.messages.push(json!({"role": "user", "content": question}));
+            chat.answer.clear();
+            let wanted = config.active_model(self.profile == Profile::Deep);
+            if !wanted.is_empty() {
+                chat.model = wanted.into();
+            }
+        }
+        let provider = self.provider.get();
+        if !self.chat.borrow().model.is_empty() {
+            self.request_answer();
+        } else if provider == Provider::Local {
+            self.find_local_model();
+        } else {
+            self.finish(Event::Failed("Choose a model first, by its exact name: :ai openai NAME".into()));
+        }
+    }
+
+    /// Asks the local server for its models and continues with the first one.
+    fn find_local_model(self: &Rc<Self>) {
+        let mut list = String::new();
+        self.transfer(&api::models_request(&config::get().local), move |me, line| {
+            let Some(status) = api::parse_status(line) else {
+                list += line;
+                return false;
+            };
+            let reply = api::Reply::new(Provider::Local);
+            me.end_transfer();
+            if status.exit != 0 {
+                me.finish(Event::Failed(reply.unreachable()));
+            } else if !(200..300).contains(&status.http) {
+                me.finish(Event::Failed(reply.describe_error(status.http, &list)));
+            } else if let Some(model) = api::first_model(&list) {
+                me.chat.borrow_mut().model = model;
+                me.request_answer();
+            } else {
+                me.finish(Event::Failed("The local AI has no model yet. For Ollama: ollama pull NAME".into()));
+            }
+            true
+        });
+    }
+
+    fn request_answer(self: &Rc<Self>) {
+        let provider = self.provider.get();
+        let config = config::get();
+        let key = api_key::load(provider);
+        if provider.needs_key() && key.is_none() {
+            return self
+                .finish(Event::Failed("There is no API key yet. Copy yours, then type :key to save it.".into()));
+        }
+        let system = help::system_prompt();
+        let request = {
+            let chat = self.chat.borrow();
+            match provider {
+                Provider::Anthropic => api::anthropic_request(
+                    key.as_deref().unwrap_or_default(),
+                    &chat.model,
+                    self.profile,
+                    &system,
+                    &chat.messages,
+                ),
+                Provider::Local => api::openai_request(None, &config.local, &chat.model, &system, &chat.messages),
+                _ => api::openai_request(key.as_deref(), &config.openai, &chat.model, &system, &chat.messages),
+            }
+        };
+        let mut reply = api::Reply::new(provider);
+        self.transfer(&request, move |me, line| {
+            let Some(event) = reply.read(line) else { return false };
+            match &event {
+                Event::Text(text) => me.chat.borrow_mut().answer += text,
+                Event::Searching => me.chat.borrow_mut().answer.clear(),
+                Event::Done | Event::Failed(_) => {
+                    me.end_transfer();
+                    me.finish(event);
+                    return true;
+                }
+            }
+            me.emit(event);
+            false
+        });
+    }
+
+    /// Runs `curl` and calls `on_line` with its output until that returns `true`.
+    fn transfer(self: &Rc<Self>, request: &api::Request, mut on_line: impl FnMut(&Rc<Self>, &str) -> bool + 'static) {
+        let start = || -> std::io::Result<(Child, UnixStream, UnixStream)> {
+            let (output, stdout) = UnixStream::pair()?;
+            let (mut input, stdin) = UnixStream::pair()?;
+            let child = Command::new("curl")
+                // --disable has to come first: it ignores the user's ~/.curlrc.
+                .args(["--disable", "--config", "-"])
+                .current_dir("/")
+                .stdin(Stdio::from(OwnedFd::from(stdin)))
+                .stdout(Stdio::from(OwnedFd::from(stdout)))
+                .stderr(Stdio::null())
+                .spawn()?;
+            input.write_all(request.to_curl_config().as_bytes())?;
+            input.shutdown(std::net::Shutdown::Write)?;
+            Ok((child, input, output))
+        };
+        let Ok((child, input, output)) = start() else {
+            return self
+                .finish(Event::Failed("Can't start curl, which is needed for this AI. Is it installed?".into()));
+        };
+        let me = Rc::downgrade(self);
+        let generation = self.generation.get();
+        let source = line_reader::read_lines(output, move |line| {
+            let Some(me) = me.upgrade().filter(|me| me.generation.get() == generation) else {
+                return ControlFlow::Break;
+            };
+            me.last_activity.set(Instant::now());
+            let finished = match line {
+                Some(line) => on_line(&me, line),
+                None => {
+                    me.end_transfer();
+                    me.finish(Event::Failed("The request stopped unexpectedly. Ask again.".into()));
+                    true
+                }
+            };
+            if finished { ControlFlow::Break } else { ControlFlow::Continue }
+        });
+        self.process.replace(Some(Process { child, input, source }));
+    }
+
+    /// Ends the transfer from within its own callback, which removes the source by returning `Break`.
+    fn end_transfer(&self) {
+        if let Some(mut process) = self.process.take() {
+            process.source = None;
+            let _ = process.child.kill();
+            let _ = process.child.wait();
+        }
+    }
+
+    /// Completes the conversation with the answer, or removes a question that has none, and reports the result.
+    fn finish(&self, event: Event) {
+        {
+            let mut chat = self.chat.borrow_mut();
+            let answer = std::mem::take(&mut chat.answer);
+            if event == Event::Done && !answer.trim().is_empty() {
+                chat.messages.push(json!({"role": "assistant", "content": answer}));
+            } else {
+                chat.messages.pop();
+            }
+        }
+        self.emit(event);
     }
 
     fn start_watchdog(self: &Rc<Self>) {
@@ -180,23 +370,46 @@ impl Assistant {
             let Some(me) = me.upgrade().filter(|me| me.busy.get() && me.generation.get() == generation) else {
                 return ControlFlow::Break;
             };
-            if me.last_activity.get().elapsed() < RESPONSE_TIMEOUT {
+            let local = me.provider.get() == Provider::Local;
+            if me.last_activity.get().elapsed() < if local { LOCAL_RESPONSE_TIMEOUT } else { RESPONSE_TIMEOUT } {
                 return ControlFlow::Continue;
             }
-            me.shutdown();
-            me.emit(Event::Failed("No answer for a minute. Check the connection and ask again.".into()));
+            let why = if local {
+                "The local AI hasn't answered for five minutes. A smaller model may help."
+            } else {
+                "No answer for a minute. Check the connection and ask again."
+            };
+            if me.provider.get() == Provider::Claude {
+                me.shutdown();
+                me.emit(Event::Failed(why.into()));
+            } else {
+                me.end_process();
+                me.finish(Event::Failed(why.into()));
+            }
             ControlFlow::Break
         });
     }
 
-    /// Interrupts the answer but keeps the conversation. The process reports this as an error, which `parse_event`
+    /// Interrupts the answer but keeps the conversation. Claude Code reports this as an error, which `parse_event`
     /// maps to [`Event::Done`].
     pub fn stop(&self) {
+        if self.provider.get() != Provider::Claude {
+            if self.busy.get() {
+                self.end_process();
+                self.finish(Event::Done);
+            }
+            return;
+        }
         self.send(json!({"type": "control_request", "request_id": "stop", "request": {"subtype": "interrupt"}}));
     }
 
-    /// Terminates the process, which discards the conversation.
+    /// Discards the conversation.
     pub fn shutdown(&self) {
+        self.end_process();
+        self.chat.take();
+    }
+
+    fn end_process(&self) {
         self.generation.set(self.generation.get() + 1);
         if let Some(mut r) = self.process.take() {
             if let Some(source) = r.source.take() {
@@ -246,14 +459,14 @@ fn parse_event(line: &str) -> Option<Event> {
     }
 }
 
-const OFFLINE: &str = "No connection. Check the Wi-Fi and ask again. Commands with /, = and $ still work.";
+pub const OFFLINE: &str = "No connection. Check the Wi-Fi and ask again. Commands with /, = and $ still work.";
 
 /// Turns an error from Claude Code into a message for the user.
 fn describe_error(error: &str) -> String {
     let e = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
     if has(&["login", "api key", "authenticat", "oauth"]) {
-        "Not logged in. Run claude in a terminal and log in.".into()
+        "Not logged in. Run claude in a terminal and log in, or choose another AI with :ai.".into()
     } else if has(&["limit"]) {
         format!("Claude's limit is reached. {}", error.lines().next().unwrap_or(""))
     } else if has(&["connect", "network", "fetch", "enotfound", "timed out", "timeout"]) {

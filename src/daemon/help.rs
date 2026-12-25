@@ -2,7 +2,7 @@
 //!
 //! Command and setting descriptions are generated from the same tables the application uses.
 use crate::commands::COMMANDS;
-use crate::config::{self, SETTINGS};
+use crate::config::{self, Provider, SETTINGS};
 use crate::mode::Mode;
 use crate::web;
 use std::fmt::Write;
@@ -48,7 +48,9 @@ I'm Quip. Type something and press Enter. The first character decides what happe
 
 **Keys:** Tab completes. Up and Down pick, or bring back earlier questions. Esc goes one step back.
 
-**My settings:** just ask, like \"make the bar wider\", or type `:config`.
+**My settings:** just ask, like \"make the bar wider\" or \"open with ctrl alt q\", or type `:config`.
+
+**Who answers:** `:ai` switches between Claude, your own API key and a local AI.
 
 **Find a command:** type `:help` and a word, like `:help screen`. With only a space after it, you get all of them.
 ";
@@ -77,6 +79,7 @@ pub fn system_prompt() -> String {
     let _ = writeln!(out, "\nSearch engines: {}, ?url (opens an address)", engines.join(", "));
     out += "\nYour settings, for @set, with their present values:\n";
     let now = |key: &str| match key {
+        "key" => c.key.clone(),
         "search" => c.search.clone(),
         "model" => c.model.clone(),
         "deep_model" => c.deep_model.clone(),
@@ -91,6 +94,17 @@ pub fn system_prompt() -> String {
     for (key, what, accepts) in SETTINGS {
         let _ = writeln!(out, "{key} = {}: {what}. Accepts {accepts}", now(key));
     }
+    let model = Some(c.active_model(false)).filter(|m| !m.is_empty()).unwrap_or("its first model");
+    let _ = writeln!(
+        out,
+        "You answer through: {} ({model}). You can't change this with @set. The user can, with `:ai` and a name:",
+        c.provider.description()
+    );
+    for provider in Provider::ALL {
+        let _ = writeln!(out, "- `:ai {}`: {}", provider.name(), provider.description());
+    }
+    out +=
+        "A model can follow the name. `:key` saves an API key from the clipboard. Never ask for a key in the chat.\n";
     out += "engines.NAME: an extra search engine, a web address with %s where the words go\n\
             The file is ~/.config/quip/config.toml, `:config` opens it. Custom `/` commands can only be added there by the \
             user, under [commands], as a program and its arguments: notes = [\"code\", \"/home/me/notes\"]. Saving is enough.\n\

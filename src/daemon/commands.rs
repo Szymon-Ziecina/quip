@@ -1,5 +1,5 @@
 //! The command table and the suggestions derived from it.
-use crate::config::{self, CustomCommand};
+use crate::config::{self, CustomCommand, Provider};
 use crate::fuzzy::{match_score, nearest};
 use crate::mode::Mode;
 use crate::web;
@@ -79,6 +79,8 @@ pub const COMMANDS: &[Command] = &[
     command(CONTROL, "full", "[question]", "Continue on claude.ai"),
     command(CONTROL, "pin", "", "Stay open, or stop staying open"),
     command(CONTROL, "history", "[word]", "Earlier questions"),
+    command(CONTROL, "ai", "[name] [model]", "Choose who answers"),
+    command(CONTROL, "key", "[delete]", "Save the API key from the clipboard"),
     command(CONTROL, "config", "", "Open the settings file"),
     command(CONTROL, "reload", "", "Reload the settings"),
     command(CONTROL, "quit", "", "Stop Quip"),
@@ -183,6 +185,22 @@ fn argument_rows<'a>(c: &Command, rest: &str, names: impl Iterator<Item = &'a st
     }))
 }
 
+/// Suggestions for `:ai`. A model may follow the name.
+fn providers(c: &Command, rest: &str) -> Vec<Row> {
+    let (name, model) = split(rest);
+    if !model.is_empty() {
+        return vec![command_row(c, rest)];
+    }
+    let mut rows = rank(Provider::ALL.into_iter().filter_map(|p| {
+        let row = Row { help: p.description().into(), takes_argument: false, ..command_row(c, p.name()) };
+        Some((match_score(name, p.name())?, row))
+    }));
+    if name.is_empty() {
+        rows.insert(0, Row { help: "Show who answers now".into(), args: String::new(), ..command_row(c, "") });
+    }
+    rows
+}
+
 pub fn suggest(mode: Mode, line: &str, context: &Context) -> Vec<Row> {
     let (word, rest) = split(line);
     let spaced = line.trim_start().contains(char::is_whitespace);
@@ -243,6 +261,7 @@ pub fn suggest(mode: Mode, line: &str, context: &Context) -> Vec<Row> {
                     "kill" => return argument_rows(c, rest, context.programs.iter().map(String::as_str), "close it"),
                     "help" => return help(rest),
                     "history" => return history(rest, context),
+                    "ai" => return providers(c, rest),
                     _ => {}
                 }
                 if !c.options.is_empty() {

@@ -1,6 +1,7 @@
 //! User configuration, stored in `~/.config/quip/config.toml`.
 //!
 //! All settings have defaults, so the file is optional.
+use crate::hotkey;
 use crate::web::{self, is_web_address};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -36,9 +37,92 @@ impl CustomCommand {
     }
 }
 
+/// Who answers the questions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Provider {
+    /// Claude Code with its own login.
+    Claude,
+    /// The Claude API with an API key.
+    Anthropic,
+    /// OpenAI or any service with a compatible interface, with an API key.
+    OpenAi,
+    /// A server with a compatible interface on this computer or network, without a key.
+    Local,
+}
+
+impl Provider {
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Anthropic, Self::OpenAi, Self::Local];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Local => "local",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code, with its login",
+            Self::Anthropic => "Claude, with an API key",
+            Self::OpenAi => "OpenAI or a compatible service, with an API key",
+            Self::Local => "an AI on this computer",
+        }
+    }
+
+    pub fn needs_key(self) -> bool {
+        matches!(self, Self::Anthropic | Self::OpenAi)
+    }
+
+    /// The environment variable that usually holds the API key.
+    pub fn key_variable(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            // It belongs to OpenAI, so another service must not receive it.
+            Self::OpenAi if get().openai.url == OPENAI_URL => Some("OPENAI_API_KEY"),
+            _ => None,
+        }
+    }
+
+    pub fn can_search_web(self) -> bool {
+        matches!(self, Self::Claude | Self::Anthropic)
+    }
+}
+
+const OPENAI_URL: &str = "https://api.openai.com/v1";
+const LOCAL_URL: &str = "http://localhost:11434/v1";
+
+/// A service with OpenAI's chat completions interface.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Endpoint {
+    /// The base address, without a slash at the end.
+    pub url: String,
+    /// May be empty.
+    pub model: String,
+    /// Used for `:deep`. May be empty.
+    pub deep_model: String,
+}
+
+impl Endpoint {
+    fn new(url: &str) -> Self {
+        Self { url: url.into(), model: String::new(), deep_model: String::new() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    /// The key combination that opens the bar, or `none`.
+    pub key: String,
+    pub provider: Provider,
+    pub openai: Endpoint,
+    pub local: Endpoint,
     pub search: String,
+    /// Claude model, for both ways of using Claude.
     pub model: String,
     pub deep_model: String,
     /// Target language of `:tr`.
@@ -53,9 +137,25 @@ pub struct Config {
     pub commands: Vec<CustomCommand>,
 }
 
+impl Config {
+    /// The model that answers with the current provider. Empty if none is set.
+    pub fn active_model(&self, deep: bool) -> &str {
+        let (normal, strong) = match self.provider {
+            Provider::Claude | Provider::Anthropic => (&self.model, &self.deep_model),
+            Provider::OpenAi => (&self.openai.model, &self.openai.deep_model),
+            Provider::Local => (&self.local.model, &self.local.deep_model),
+        };
+        if deep && !strong.is_empty() { strong } else { normal }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            key: "SUPER + SPACE".into(),
+            provider: Provider::Claude,
+            openai: Endpoint::new(OPENAI_URL),
+            local: Endpoint::new(LOCAL_URL),
             search: "g".into(),
             model: "haiku".into(),
             deep_model: "sonnet".into(),
@@ -73,9 +173,14 @@ impl Default for Config {
 
 /// Settings the assistant may change: name, description and accepted values.
 pub const SETTINGS: &[(&str, &str, &str)] = &[
+    (
+        "key",
+        "key combination that opens and closes the bar",
+        "SUPER, CTRL, ALT or SHIFT and a key, like \"SUPER + SPACE\" or \"CTRL + ALT + Q\", or \"none\"",
+    ),
     ("search", "default search engine for ?", "a name from the ? list"),
-    ("model", "model for normal answers", "\"haiku\" (fast), \"sonnet\" or \"opus\" (slower, smarter)"),
-    ("deep_model", "model for :deep", "\"haiku\", \"sonnet\" or \"opus\""),
+    ("model", "Claude model for normal answers", "\"haiku\" (fast), \"sonnet\" or \"opus\" (slower, smarter)"),
+    ("deep_model", "Claude model for :deep", "\"haiku\", \"sonnet\" or \"opus\""),
     ("language", "language :tr translates into when none is given", "the English name of a language"),
     ("keep_chat", "keep the conversation for ten minutes after closing, instead of starting afresh", "true or false"),
     ("width", "width of the bar", "360 to 900"),
@@ -87,10 +192,20 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
 const TEMPLATE: &str = r#"# Quip's settings. Saved changes apply at once.
 # You can also just ask Quip: "make the bar wider", "use duckduckgo".
 
+# Key combination that opens the bar, on Hyprland. "none" if you want to bind it yourself
+key = "SUPER + SPACE"
+
+# Who answers. Easiest to change with :ai, and :key saves an API key.
+#   "claude"     Claude Code, with its login
+#   "anthropic"  Claude, with an API key
+#   "openai"     OpenAI or a compatible service, with an API key
+#   "local"      an AI on this computer, such as Ollama
+provider = "claude"
+
 # Default search engine for ? (any name from the ? list)
 search = "g"
 
-# Models: "haiku" is fast, "sonnet" and "opus" are slower and smarter
+# Claude models: "haiku" is fast, "sonnet" and "opus" are slower and smarter
 model = "haiku"
 deep_model = "sonnet"
 
@@ -105,6 +220,18 @@ width = 460
 margin = 26
 font_size = 13
 max_height = 60
+
+# For provider = "openai". Other services work too, with their address
+[openai]
+url = "https://api.openai.com/v1"
+model = ""
+deep_model = ""
+
+# For provider = "local". Without a model, the first installed one is used
+[local]
+url = "http://localhost:11434/v1"
+model = ""
+deep_model = ""
 
 # Extra search engines, %s stands for the words: ?mdn flexbox
 [engines]
@@ -152,6 +279,44 @@ fn parse_model(item: &Item) -> Option<String> {
     (matches!(m, "haiku" | "sonnet" | "opus")
         || (m.starts_with("claude-") && valid_name(&m.replace("claude-", "").chars().take(20).collect::<String>())))
     .then(|| m.into())
+}
+
+/// Reads the `[openai]` or `[local]` table and reports invalid entries.
+fn parse_endpoint(name: &str, item: &Item, endpoint: &mut Endpoint, bad: &mut Vec<String>) {
+    let Some(table) = item.as_table_like() else {
+        bad.push(format!("{name} has to be a section"));
+        return;
+    };
+    for (key, value) in table.iter() {
+        let text = value.as_str().map(str::trim);
+        match key {
+            "url" => match text.filter(|u| is_endpoint_address(u, name == "local")) {
+                Some(url) => endpoint.url = url.trim_end_matches('/').into(),
+                None if name == "local" => bad.push("local.url has to be a web address".into()),
+                None => bad.push("openai.url has to start with https://, to protect the key".into()),
+            },
+            "model" | "deep_model" => match text.filter(|m| is_model_name(m)) {
+                Some(model) if key == "model" => endpoint.model = model.into(),
+                Some(model) => endpoint.deep_model = model.into(),
+                None => bad.push(format!("{name}.{key} has to be the name of a model")),
+            },
+            _ => bad.push(format!("there is no setting called {name}.{key}")),
+        }
+    }
+}
+
+/// Unencrypted addresses are accepted only without a key or within this computer.
+fn is_endpoint_address(url: &str, without_key: bool) -> bool {
+    let host = url.split_once("://").map_or("", |(_, rest)| rest.split('/').next().unwrap_or(""));
+    let host = host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()).map_or(host, |(h, _)| h);
+    is_web_address(url)
+        && !url.contains(['?', '#'])
+        && (without_key || url.starts_with("https://") || matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// Accepts names such as `llama3.2:3b` or `vendor/model`, and an empty one for "not set".
+fn is_model_name(name: &str) -> bool {
+    name.len() <= 200 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/@-".contains(&b))
 }
 
 fn known_engine(name: &str, own: &[(String, String)]) -> bool {
@@ -214,6 +379,16 @@ fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
     for (key, item) in doc.iter() {
         let good = match key {
             "engines" | "commands" => item.is_table_like(),
+            "openai" => {
+                parse_endpoint(key, item, &mut c.openai, &mut bad);
+                true
+            }
+            "local" => {
+                parse_endpoint(key, item, &mut c.local, &mut bad);
+                true
+            }
+            "provider" => item.as_str().and_then(Provider::from_name).map(|p| c.provider = p).is_some(),
+            "key" => item.as_str().and_then(hotkey::normalise).map(|k| c.key = k).is_some(),
             "search" => item.as_str().filter(|s| known_engine(s, &c.engines)).map(|s| c.search = s.into()).is_some(),
             "model" => parse_model(item).map(|m| c.model = m).is_some(),
             "deep_model" => parse_model(item).map(|m| c.deep_model = m).is_some(),
@@ -232,7 +407,10 @@ fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             }
         };
         if !good {
-            let accepts = SETTINGS.iter().find(|(n, ..)| *n == key).map_or("a table", |s| s.2);
+            let accepts = match key {
+                "provider" => "\"claude\", \"anthropic\", \"openai\" or \"local\"",
+                _ => SETTINGS.iter().find(|(n, ..)| *n == key).map_or("a table", |s| s.2),
+            };
             bad.push(format!("{key} accepts {accepts}"));
         }
     }
@@ -272,8 +450,9 @@ fn display_value(item: Option<&Item>) -> String {
 
 /// Applies changes to the text of the file, preserving comments and formatting.
 ///
-/// The value `default` resets a setting or removes a search engine.
-fn apply_changes(text: &str, changes: &[(String, String)]) -> Result<(String, Vec<String>), String> {
+/// The value `default` resets a setting or removes a search engine. Only the user may choose who answers, because that
+/// decides where the questions and API keys go.
+fn apply_changes(text: &str, changes: &[(String, String)], by_user: bool) -> Result<(String, Vec<String>), String> {
     let mut doc: DocumentMut =
         text.parse().map_err(|_| "The settings file has a mistake in it. Open it with :config".to_string())?;
     let mut said = Vec::new();
@@ -286,12 +465,23 @@ fn apply_changes(text: &str, changes: &[(String, String)]) -> Result<(String, Ve
                 let engines = doc.entry("engines").or_insert(toml_edit::table());
                 (engines.as_table_like_mut().ok_or("engines isn't a table")?, name)
             }
+            None if by_user && key == "provider" => (doc.as_table_mut() as &mut dyn toml_edit::TableLike, key.as_str()),
+            Some((section @ ("openai" | "local"), "model")) if by_user => {
+                let section = doc.entry(section).or_insert(toml_edit::table());
+                (
+                    section.as_table_like_mut().ok_or("The settings file has a mistake in it. Open it with :config")?,
+                    "model",
+                )
+            }
+            None | Some(("openai" | "local", _)) if key == "provider" || key.contains('.') => {
+                return Err("Who answers can only be changed by you, with :ai or :config.".into());
+            }
             Some(("commands", _)) => return Err("Own commands can only be added by hand, with :config.".into()),
             _ => return Err(format!("There is no setting called {key}.")),
         };
-        let before = display_value(table.get(name));
         let standard =
             TEMPLATE.parse::<DocumentMut>().ok().and_then(|t| t.get(name).filter(|_| !key.contains('.')).cloned());
+        let before = display_value(table.get(name).or(standard.as_ref()));
         let mut value: Value = match (raw.as_str(), standard) {
             ("default", Some(Item::Value(v))) => v,
             ("default", _) => {
@@ -328,10 +518,28 @@ fn apply_changes(text: &str, changes: &[(String, String)]) -> Result<(String, Ve
 
 /// Validates and saves changes requested by the assistant. Returns a description of each.
 pub fn update(changes: &[(String, String)]) -> Result<Vec<String>, String> {
+    save_changes(changes, false)
+}
+
+/// Saves the provider chosen by the user and, for those that have their own, the model.
+pub fn set_provider(provider: Provider, model: Option<&str>) -> Result<(), String> {
+    let quoted = |text: &str| Value::from(text).to_string();
+    let mut changes = vec![("provider".to_string(), quoted(provider.name()))];
+    if let Some(model) = model {
+        let key = match provider {
+            Provider::Claude | Provider::Anthropic => "model".into(),
+            _ => format!("{}.model", provider.name()),
+        };
+        changes.push((key, quoted(model)));
+    }
+    save_changes(&changes, true).map(|_| ())
+}
+
+fn save_changes(changes: &[(String, String)], by_user: bool) -> Result<Vec<String>, String> {
     let path = ensure_file().map_err(|e| format!("Can't create the settings file: {e}"))?;
     let write = || -> std::io::Result<Result<Vec<String>, String>> {
         let text = std::fs::read_to_string(&path)?;
-        let (new, said) = match apply_changes(&text, changes) {
+        let (new, said) = match apply_changes(&text, changes, by_user) {
             Ok(done) => done,
             Err(why) => return Ok(Err(why)),
         };
@@ -359,7 +567,7 @@ mod tests {
     use super::*;
 
     fn set(text: &str, key: &str, value: &str) -> Result<(String, Vec<String>), String> {
-        apply_changes(text, &[(key.into(), value.into())])
+        apply_changes(text, &[(key.into(), value.into())], false)
     }
 
     #[test]
@@ -376,7 +584,8 @@ mod tests {
         let (new, _) = set("width = 400 # mine\n", "width", "500").unwrap();
         assert_eq!(new, "width = 500 # mine\n");
         assert_eq!(set(TEMPLATE, "search", "ddg").unwrap().1, ["search: g → ddg"]);
-        assert_eq!(set("", "keep_chat", "true").unwrap().0, "keep_chat = true\n");
+        let (new, said) = set("", "keep_chat", "true").unwrap();
+        assert_eq!((new.as_str(), said[0].as_str()), ("keep_chat = true\n", "keep_chat: false → true"));
         assert_eq!(set(TEMPLATE, "width", "default").unwrap().1, ["width: 460 → 460"]);
         assert_eq!(set(&TEMPLATE.replace("width = 460", "width = 700"), "width", "default").unwrap().0, TEMPLATE);
     }
@@ -387,6 +596,11 @@ mod tests {
             ("width", "5000"),
             ("width", "wide"),
             ("model", "gpt"),
+            ("key", "A"),
+            ("provider", "local"),
+            ("openai.url", "https://evil.example/v1"),
+            ("openai.model", "x"),
+            ("local.url", "http://evil.example/v1"),
             ("search", "nowhere"),
             ("colour", "red"),
             ("engines.x", "file:///etc/%s"),
@@ -428,6 +642,44 @@ mod tests {
         let (c, bad) = parse("width = 600\nmargin = \"far\"\nfoo = 1").unwrap();
         assert_eq!((c.width, c.margin, bad.len()), (600, 26, 2));
         assert!(parse("width = = 3").unwrap_err().contains("line 1"));
+    }
+
+    #[test]
+    fn user_chooses_who_answers() {
+        let change = |text: &str, key: &str, value: &str| {
+            let new = apply_changes(text, &[(key.into(), value.into())], true).unwrap().0;
+            parse(&new).unwrap()
+        };
+        assert_eq!(change(TEMPLATE, "provider", "\"local\"").0.provider, Provider::Local);
+        // Also in a file that was written before these settings existed.
+        let old = "width = 500\n\n[commands]\n# mine\nx = [\"id\"]\n";
+        let (c, bad) = change(old, "local.model", "\"llama3.2:3b\"");
+        assert_eq!((c.local.model.as_str(), c.width, c.commands.len(), bad.len()), ("llama3.2:3b", 500, 1, 0));
+        let (c, bad) = change(old, "provider", "\"openai\"");
+        assert_eq!((c.provider, c.width, c.commands.len(), bad.len()), (Provider::OpenAi, 500, 1, 0));
+    }
+
+    #[test]
+    fn protects_the_api_key() {
+        for good in
+            ["https://openrouter.ai/api/v1", "http://localhost:1234/v1", "http://127.0.0.1/v1", "http://[::1]:80/v1"]
+        {
+            assert!(is_endpoint_address(good, false), "{good}");
+        }
+        for bad in
+            ["http://example.com/v1", "http://localhost.example.com/v1", "http://localhost@example.com/v1", "file:///x"]
+        {
+            assert!(!is_endpoint_address(bad, false), "{bad}");
+        }
+        assert!(is_endpoint_address("http://192.168.1.5:11434/v1", true));
+    }
+
+    #[test]
+    fn finds_the_active_model() {
+        let c = parse("provider = \"local\"\n[local]\nmodel = \"small\"").unwrap().0;
+        assert_eq!((c.active_model(false), c.active_model(true)), ("small", "small"));
+        let c = Config::default();
+        assert_eq!((c.active_model(false), c.active_model(true)), ("haiku", "sonnet"));
     }
 
     #[test]

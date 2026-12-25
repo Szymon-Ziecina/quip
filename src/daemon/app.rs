@@ -2,9 +2,10 @@
 use crate::assistant::{Assistant, Event, Profile};
 use crate::card::{self, Card};
 use crate::commands::Context;
-use crate::config;
+use crate::config::{self, Provider};
 use crate::focus_grab::FocusGrab;
 use crate::history;
+use crate::hotkey;
 use crate::ipc;
 use crate::line_reader;
 use crate::mode::Mode;
@@ -61,6 +62,8 @@ struct App {
     /// Handles a single `:web` or `:deep` question.
     secondary_assistant: RefCell<Option<Rc<Assistant>>>,
     conversation: RefCell<Vec<Turn>>,
+    /// Who the conversation is with.
+    conversation_provider: Cell<Provider>,
     last_request: RefCell<Option<Request>>,
     context: RefCell<Context>,
     /// Current position while browsing the history.
@@ -80,8 +83,6 @@ struct App {
     pending_reply: RefCell<Option<String>>,
     stopped: Cell<bool>,
     expiry_timer: RefCell<Option<glib::SourceId>>,
-    /// Hyprland's event stream, read only while the bar is open.
-    window_events: RefCell<Option<glib::SourceId>>,
     focus_grab: RefCell<Option<FocusGrab>>,
     trace: bool,
 }
@@ -162,6 +163,7 @@ impl App {
             assistant: Self::assistant(me, Profile::Normal),
             secondary_assistant: RefCell::default(),
             conversation: RefCell::default(),
+            conversation_provider: Cell::new(config::get().provider),
             last_request: RefCell::default(),
             context: RefCell::new(Context { history: history::load(), ..Context::default() }),
             history_position: Cell::default(),
@@ -175,11 +177,14 @@ impl App {
             pending_reply: RefCell::default(),
             stopped: Cell::new(false),
             expiry_timer: RefCell::default(),
-            window_events: RefCell::default(),
             focus_grab: RefCell::new(gdk::Display::default().as_ref().and_then(FocusGrab::new)),
             trace: std::env::var_os("QUIP_TRACE").is_some(),
         });
         app.connect_signals();
+        app.watch_hyprland();
+        if let Err(why) = hotkey::apply(&config::get().key) {
+            eprintln!("quip: {why}");
+        }
         app
     }
 
@@ -262,8 +267,18 @@ impl App {
                 move || {
                     let was = config::get();
                     app.config_error.replace(config::load().err());
-                    if was != config::get() {
+                    let now = config::get();
+                    if was != now {
                         app.apply_settings();
+                    }
+                    if was.provider != now.provider && !app.is_busy() {
+                        // The next AI must not receive what was said to the previous one.
+                        app.new_conversation();
+                    }
+                    if was.key != now.key
+                        && let Err(why) = hotkey::apply(&now.key)
+                    {
+                        app.config_error.replace(Some(why));
                     }
                 }
             ),
@@ -365,7 +380,8 @@ impl App {
             Event::Done => {
                 let held = self.pending_reply.take().unwrap_or_default();
                 let stopped = self.stopped.get();
-                let profile = self.secondary_assistant.take().map_or(Profile::Normal, |o| o.profile);
+                let assistant = self.secondary_assistant.take().unwrap_or_else(|| self.assistant.clone());
+                let profile = assistant.profile;
                 if !stopped && let Some(changes) = config::from_reply(&held) {
                     self.change_settings(&changes);
                     return;
@@ -377,8 +393,8 @@ impl App {
                 transcript.push(&held);
                 let what = match (stopped, profile == Profile::Web) {
                     (true, _) => "stopped".into(),
-                    (_, true) => format!("{}, web", profile.model()),
-                    _ => profile.model(),
+                    (_, true) => format!("{}, web", assistant.model()),
+                    _ => assistant.model(),
                 };
                 transcript.finish(&format!("{seconds:.1}s · {what}"));
                 self.record_turn(profile);
@@ -463,7 +479,6 @@ impl App {
             self.card.transcript().fail(&why);
             self.card.content_changed(true);
         }
-        self.watch_new_windows();
         self.prepare();
         self.context.borrow_mut().apps.clear(); // refreshed on demand, in case apps were installed
         if self.trace {
@@ -513,9 +528,6 @@ impl App {
             }
         );
         self.expiry_timer.replace(Some(glib::timeout_add_local_once(CONVERSATION_TIMEOUT, forget)));
-        if let Some(id) = self.window_events.take() {
-            id.remove();
-        }
         self.card.hide_card();
     }
 
@@ -551,12 +563,11 @@ impl App {
         );
     }
 
-    /// Hides the bar when a new window opens.
-    fn watch_new_windows(self: &Rc<Self>) {
-        let Some(id) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE") else { return };
-        let path = ipc::runtime_dir().join("hypr").join(id).join(".socket2.sock");
-        let Ok(stream) = UnixStream::connect(path) else { return };
-        let source = line_reader::read_lines(
+    /// Hides the bar when a new window opens, and registers the key again after Hyprland has reloaded its settings.
+    fn watch_hyprland(self: &Rc<Self>) {
+        let Some(dir) = hotkey::hyprland_dir() else { return };
+        let Ok(stream) = UnixStream::connect(dir.join(".socket2.sock")) else { return };
+        line_reader::read_lines(
             stream,
             glib::clone!(
                 #[weak(rename_to = app)]
@@ -564,26 +575,18 @@ impl App {
                 #[upgrade_or]
                 ControlFlow::Break,
                 move |line| {
-                    match line {
-                        Some(line) if !line.starts_with("openwindow>>") => ControlFlow::Continue,
-                        Some(_) if app.card.is_pinned() => ControlFlow::Continue,
-                        Some(_) => {
-                            // `hide` would otherwise remove the source that is currently running.
-                            app.window_events.take();
-                            app.hide();
-                            ControlFlow::Break
-                        }
-                        None => {
-                            app.window_events.take();
-                            ControlFlow::Break
-                        }
+                    let Some(line) = line else { return ControlFlow::Break };
+                    if line.starts_with("openwindow>>") && !app.card.is_pinned() {
+                        app.hide();
+                    } else if line.starts_with("configreloaded>>")
+                        && let Err(why) = hotkey::apply(&config::get().key)
+                    {
+                        eprintln!("quip: {why}");
                     }
+                    ControlFlow::Continue
                 }
             ),
         );
-        if let Some(old) = self.window_events.replace(source) {
-            old.remove();
-        }
     }
 
     /// Handles commands from the client.

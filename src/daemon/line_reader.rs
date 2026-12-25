@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 
 /// Calls `on_line` with every line, then once with `None` at the end of the stream.
 ///
-/// The source is removed condition `on_line` returns `Break` or has received `None`. The caller must not remove it again.
+/// The source is removed once `on_line` returns `Break` or has received `None`. The caller must not remove it again.
 pub fn read_lines(
     stream: UnixStream,
     mut on_line: impl FnMut(Option<&str>) -> ControlFlow + 'static,

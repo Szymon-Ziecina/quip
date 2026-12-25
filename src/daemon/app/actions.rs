@@ -1,8 +1,7 @@
 //! User actions: suggestions, submitting input and running commands.
 use super::*;
 use crate::commands::{self, Row};
-use crate::{calc, system};
-use crate::{config, help, shell};
+use crate::{api_key, calc, config, help, shell, system};
 
 /// Time for the hide animation to finish, so that the bar isn't in a screenshot.
 const HIDE_ANIMATION_TIME: Duration = Duration::from_millis(350);
@@ -279,7 +278,9 @@ impl App {
 
     /// Applies setting changes requested by the assistant, after validation.
     pub(super) fn change_settings(self: &Rc<Self>, changes: &[(String, String)]) {
-        match config::update(changes) {
+        // Check this first, because the settings can't know which combinations are taken.
+        let key = changes.iter().find(|(name, _)| name == "key").map(|(_, value)| value.trim_matches('"'));
+        match key.map_or(Ok(()), hotkey::check).and_then(|()| config::update(changes)) {
             Ok(said) => {
                 let list: Vec<String> = said.iter().map(|s| format!("- {s}")).collect();
                 self.card.transcript().push(&list.join("\n"));
@@ -287,6 +288,9 @@ impl App {
                 self.record_turn(Profile::Normal);
                 let _ = config::load();
                 self.apply_settings();
+                if let Err(why) = hotkey::apply(&config::get().key) {
+                    self.card.transcript().fail(&why);
+                }
             }
             Err(why) => self.card.transcript().fail(&why),
         }
@@ -326,6 +330,11 @@ impl App {
         self.pending_reply.replace(request.allow_actions.then(String::new));
         self.request_started.set(Instant::now());
         let main = request.profile == Profile::Normal;
+        // The settings may have changed during an answer. What was said to one AI must not reach another.
+        let provider = config::get().provider;
+        if self.conversation_provider.replace(provider) != provider {
+            self.conversation.take();
+        }
         if !self.assistant.is_running() {
             // A new process has no conversation history.
             self.conversation.borrow_mut().iter_mut().for_each(|t| t.known_to_assistant = false);
@@ -338,7 +347,7 @@ impl App {
             return;
         }
         if request.profile == Profile::Web {
-            prompt += "\n\n(Use the WebSearch tool, then answer briefly from what it found. End with one to three \
+            prompt += "\n\n(Use the web search tool, then answer briefly from what it found. End with one to three \
                        sources, each on its own line as a Markdown link: [site name](address).)";
         }
         let other = Self::assistant(&Rc::downgrade(self), request.profile);
@@ -395,6 +404,9 @@ impl App {
                 self.new_conversation();
                 self.prepare();
             }
+            "web" if !config::get().provider.can_search_web() => {
+                self.show_result(mode, line, Err("This AI can't search the web. ?words opens a search in the browser.".into()));
+            }
             "web" | "deep" => {
                 self.add_to_history(mode, line);
                 let profile = if name == "web" { Profile::Web } else { Profile::Deep };
@@ -431,6 +443,8 @@ impl App {
                 self.begin_entry(mode, line, false);
                 self.open_link(web::claude_chat(&question));
             }
+            "ai" => self.choose_provider(line, rest),
+            "key" => self.change_api_key(rest),
             "pin" => {
                 self.set_pinned(!self.card.is_pinned());
                 notify(if self.card.is_pinned() { "Stays open" } else { "Closes by itself again" });
@@ -458,6 +472,76 @@ impl App {
             }
             "quit" => self.main_loop.quit(),
             _ => {}
+        }
+    }
+
+    /// Shows or changes who answers.
+    fn choose_provider(self: &Rc<Self>, line: &str, rest: &str) {
+        let (name, model) = commands::split(rest);
+        if name.is_empty() {
+            let now = config::get().provider;
+            self.begin_entry(Mode::Control, line, false);
+            let list: String = Provider::ALL
+                .iter()
+                .map(|p| {
+                    let mark = if *p == now { " **(now)**" } else { "" };
+                    format!("- `:ai {}` {}{mark}\n", p.name(), p.description())
+                })
+                .collect();
+            self.card.transcript().push(&format!("{list}\nA model can follow, like `:ai local llama3.2`."));
+            self.card.transcript().finish(&self.assistant.model());
+            self.card.content_changed(false);
+            return;
+        }
+        let Some(provider) = Provider::from_name(&name.to_lowercase()) else {
+            return self.show_result(Mode::Control, line, Err("I know claude, anthropic, openai and local.".into()));
+        };
+        let previous = config::get().provider;
+        if let Err(why) = config::set_provider(provider, (!model.is_empty()).then_some(model)) {
+            return self.show_result(Mode::Control, line, Err(why));
+        }
+        let _ = config::load();
+        if provider != previous {
+            // The next AI must not receive what was said to the previous one.
+            self.new_conversation();
+        }
+        self.apply_settings();
+        let model = config::get().active_model(false).to_string();
+        let next = if provider.needs_key() && api_key::load(provider).is_none() {
+            "Now copy your API key and type `:key`."
+        } else if provider == Provider::OpenAi && model.is_empty() {
+            "Now choose a model by its exact name: `:ai openai NAME`."
+        } else {
+            return self.show_result(Mode::Control, line, Ok(format!("{} {model}", provider.name()).trim().into()));
+        };
+        self.begin_entry(Mode::Control, line, false);
+        self.card.transcript().push(next);
+        self.card.transcript().finish(provider.name());
+        self.card.content_changed(false);
+    }
+
+    /// Saves the API key from the clipboard, so that it never appears on the screen, or deletes it.
+    fn change_api_key(self: &Rc<Self>, rest: &str) {
+        let provider = config::get().provider;
+        // What was typed isn't repeated, because it may be a key.
+        let show = |outcome| self.show_result(Mode::Control, "key", outcome);
+        if !provider.needs_key() {
+            return show(Err(
+                "This AI needs no key. First choose who the key is for: :ai anthropic or :ai openai.".into()
+            ));
+        }
+        match rest {
+            "" => {
+                let app = self.clone();
+                glib::spawn_future_local(async move {
+                    let text = app.window.clipboard().read_text_future().await.ok().flatten().unwrap_or_default();
+                    let outcome = api_key::save(provider, &text).map(|()| format!("key for {} saved", provider.name()));
+                    app.show_result(Mode::Control, "key", outcome);
+                });
+            }
+            "delete" if api_key::delete(provider) => show(Ok("key deleted".into())),
+            "delete" => show(Err("There is no saved key.".into())),
+            _ => show(Err("Don't type the key here. Copy it, then type only :key.".into())),
         }
     }
 

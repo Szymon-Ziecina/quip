@@ -8,7 +8,7 @@ A tiny AI bar for Hyprland. Press a key, type one line, press Enter. Quip answer
 - **Answers and actions.** "Why is the sky blue?" gets an answer. "Find me a video about brake pads" opens the search in your browser.
 - **Commands with suggestions.** Volume, screenshots, apps, web searches, a calculator and a shell, with typo-tolerant completion.
 - **Adjusts itself.** Ask it to "make the bar wider" or "use duckduckgo".
-- **No API key.** It uses [Claude Code](https://code.claude.com/docs) with your existing login. Questions count towards your plan's limits.
+- **Your choice of AI.** Claude Code with your existing login, your own API key (Claude, OpenAI and compatible services), or a local AI such as Ollama.
 
 Written in Rust with GTK 4 and gtk4-layer-shell.
 
@@ -31,7 +31,7 @@ Quip is developed and tested on Arch-based Linux (CachyOS) with Hyprland 0.57 an
 - glibc 2.39 or newer, also for the download only
 - GTK 4.18 or newer
 - gtk4-layer-shell (tested with 1.3)
-- [Claude Code](https://code.claude.com/docs), installed and logged in: `claude` has to work in your terminal. Without it, everything but the AI still works
+- One of the AIs [below](#choose-the-ai). Without any, everything but the answers still works
 
 This rules out the ready-made download on Ubuntu 24.04, Debian 12 and older: their GTK is too old.
 
@@ -40,6 +40,7 @@ This rules out the ready-made download on Ubuntu 24.04, Debian 12 and older: the
 | Package (Arch name) | Used for |
 |---|---|
 | `ttf-jetbrains-mono-nerd` | The intended font |
+| `curl` | Answers with an API key or a local AI |
 | `libqalculate` | The calculator, `=` |
 | `xdg-utils` | Opening pages and the settings file |
 | `wireplumber` | `/vol`, `/mute` |
@@ -78,21 +79,62 @@ install -Dm755 -t ~/.local/bin target/release/quip target/release/quip-daemon
 
 Keep the two programs in the same folder: `quip` is the small one your key runs, and it starts `quip-daemon`, which is the window.
 
-### 3. A key, and start at login
+### 3. Start at login
 
 Hyprland with a Lua config:
 
 ```lua
-hl.bind("SUPER + SPACE", hl.dsp.exec_cmd("~/.local/bin/quip toggle"))
 hl.on("hyprland.start", function() hl.exec_cmd("~/.local/bin/quip daemon") end)
 ```
 
 Hyprland with `hyprland.conf`:
 
 ```ini
-bind = SUPER, SPACE, exec, ~/.local/bin/quip toggle
 exec-once = ~/.local/bin/quip daemon
 ```
+
+To start it right away, run `~/.local/bin/quip daemon &` once in a terminal.
+
+### 4. The key
+
+**Super + Space** opens and closes the bar. Quip registers it with Hyprland by itself, so there is nothing to set up. (Tested with a Lua config only. If the key does nothing with `hyprland.conf`, bind it yourself as below.) If that combination already does something else, Quip leaves it alone and you choose another.
+
+To change it, ask Quip ("open with ctrl alt q"), or edit the settings:
+
+```toml
+key = "CTRL + ALT + Q"
+```
+
+It takes `SUPER`, `CTRL`, `ALT` and `SHIFT` with a key, or a single special key such as `F12` or `XF86Assistant`. Set it to `"none"` to bind a key yourself, which is also the way on other desktops: make it run `~/.local/bin/quip toggle`.
+
+### Choose the AI
+
+Type one of these into the bar. The choice is remembered.
+
+| Command | Who answers | You need |
+|---|---|---|
+| `:ai claude` | Claude Code with its login. The default. Counts towards your plan's limits | [Claude Code](https://code.claude.com/docs), logged in: `claude` has to work in your terminal |
+| `:ai anthropic` | Claude, billed per use | An API key from the [Claude Console](https://platform.claude.com) |
+| `:ai openai MODEL` | OpenAI, or a compatible service | Its API key and the exact name of a model |
+| `:ai local` | An AI on your computer | [Ollama](https://ollama.com), LM Studio, llama.cpp or another server with an OpenAI-compatible interface, running and with a model |
+
+**API key:** after choosing, copy the key and type `:key`. Quip takes it from the clipboard, so it never shows on the screen, and stores it in `~/.local/share/quip/`, readable only by you. `:key delete` removes it. If you use a clipboard history, delete the key there too. Without a saved key, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is used if it is set where Quip starts.
+
+**Local AI:** the first installed model answers unless you name one: `:ai local llama3.2`. Quip's instructions take about 2,000 tokens, so give the model a context of at least 8,000. Small models follow them less reliably, for example when opening pages.
+
+**Another address,** in the settings:
+
+```toml
+[openai]
+url = "https://openrouter.ai/api/v1"
+
+[local]
+url = "http://localhost:1234/v1"   # LM Studio
+```
+
+`:web` needs Claude, through either `claude` or `anthropic`.
+
+### Animations
 
 Quip animates itself. If it seems to animate twice, turn off Hyprland's animations for the layer namespace `quip`.
 
@@ -131,6 +173,7 @@ Type `help` and press Enter for a short guide. The first character decides what 
 | `:full [question]` | Continue on claude.ai |
 | `:pin` | Stay open |
 | `:history [word]` | Earlier questions |
+| `:ai [name] [model]`, `:key` | [Choose the AI](#choose-the-ai), save its API key |
 | `:config`, `:reload`, `:quit` | Settings, reload them, stop Quip |
 
 ### System commands
@@ -155,8 +198,10 @@ Ask Quip to change them, or type `:config` to open `~/.config/quip/config.toml`.
 
 | Setting | Default | |
 |---|---|---|
+| `key` | `"SUPER + SPACE"` | Opens and closes the bar, see [The key](#4-the-key) |
+| `provider` | `"claude"` | Who answers, see [Choose the AI](#choose-the-ai) |
 | `search` | `"g"` | Default search engine for `?` |
-| `model`, `deep_model` | `"haiku"`, `"sonnet"` | Models for normal answers and `:deep` |
+| `model`, `deep_model` | `"haiku"`, `"sonnet"` | Claude models for normal answers and `:deep`. The sections `[openai]` and `[local]` have their own |
 | `language` | `"English"` | Your language, which `:tr` translates into |
 | `keep_chat` | `false` | Keep the conversation for ten minutes after closing |
 | `width`, `margin` | `460`, `26` | Size and distance to the screen edges, in pixels |
@@ -198,16 +243,18 @@ Commands are started directly, not through a shell. For security, the AI can't a
 
 ## Privacy and safety
 
-- Questions go to Anthropic through Claude Code. Clipboard text is sent only with `:sum` and `:clip`.
-- The AI has no access to your files or programs, and can't run `/` or `$` commands. It can only answer, open `http(s)` pages, start a search and change the settings above, each checked by Quip first. With `:web` it can also search the web.
+- Questions go only to the AI you chose: Anthropic, OpenAI or the address in the settings. With a local AI they stay on your computer. After switching, the new AI doesn't see the earlier conversation. Clipboard text is sent only with `:sum` and `:clip`.
+- The AI has no access to your files or programs, and can't run `/` or `$` commands. It can only answer, open `http(s)` pages, start a search and change settings, each checked by Quip first. It can't choose which AI answers, change addresses or see API keys. With `:web` it can also search the web.
 - The last 200 questions are kept in `~/.local/state/quip/history`, readable only by you. Answers aren't stored.
 
 ## Problems
 
 | What you see | Try |
 |---|---|
-| The key does nothing | Run `~/.local/bin/quip-daemon --show` in a terminal and read the error |
+| The key does nothing | Is Quip running? `~/.local/bin/quip show` starts it. If the bar opens, the combination is probably taken: choose another |
+| Nothing opens at all | Run `~/.local/bin/quip-daemon --show` in a terminal and read the error |
 | "Can't start Claude Code" or a login message | Run `claude` in a terminal and log in |
+| "Can't reach the local AI" | Start its server, for example `ollama serve`, and check the address in `:config` |
 | "No connection" | Check the network. `/`, `=` and `$` still work |
 | Quip is stuck | `~/.local/bin/quip quit`, then press the key again |
 
@@ -216,7 +263,7 @@ Commands are started directly, not through a shell. For security, the AI can't a
 ```sh
 ~/.local/bin/quip quit
 rm ~/.local/bin/quip ~/.local/bin/quip-daemon
-rm -r ~/.config/quip ~/.local/state/quip
+rm -r ~/.config/quip ~/.local/state/quip ~/.local/share/quip
 ```
 
 ## Development
@@ -239,7 +286,9 @@ Only one daemon can run at a time, so stop an installed one first with `quip qui
 | `src/daemon/card.rs`, `transcript.rs`, `animation.rs` | Drawing and animation |
 | `src/daemon/commands.rs` | The command table and suggestions |
 | `src/daemon/system.rs` | What each `/` command runs |
-| `src/daemon/assistant.rs` | The Claude Code process |
+| `src/daemon/assistant.rs` | The conversation, through Claude Code or an API |
+| `src/daemon/api.rs`, `api_key.rs` | Requests to AI services, and the stored keys |
+| `src/daemon/hotkey.rs` | Registers the key with Hyprland |
 | `src/daemon/config.rs` | Settings |
 | `assistant/system-prompt.txt` | The assistant's base prompt. `help.rs` adds the commands and settings |
 
