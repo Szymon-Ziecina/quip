@@ -1,10 +1,13 @@
 //! The long-running side: owns the window, the socket and the colours.
-use crate::assistant::{self, Assistant, Event};
+use crate::assistant::{self, Assistant, Event, Kind};
 use crate::card::{self, Card};
 use crate::grab::Grabber;
+use crate::commands::World;
+use crate::history;
 use crate::ipc;
 use crate::lines;
 use crate::prefix::Mode;
+use crate::shell::Shell;
 use crate::theme::Theme;
 use crate::web::{self, Visit};
 use glib::ControlFlow;
@@ -23,11 +26,50 @@ const FORGET: Duration = Duration::from_secs(600);
 /// How long the note about an opened page stays.
 const LINGER: Duration = Duration::from_millis(900);
 
+#[path = "act.rs"]
+mod act;
+
+/// A question for the assistant.
+#[derive(Clone)]
+struct Ask {
+    mode: Mode,
+    /// As it stands in the card.
+    shown: String,
+    prompt: String,
+    kind: Kind,
+    /// Whether the reply may open a page. Not when it is about text from elsewhere, which could ask for that.
+    actions: bool,
+}
+
+struct Turn {
+    question: String,
+    answer: String,
+    /// The main process was there. If not, it is told with the next question.
+    heard: bool,
+}
+
 struct App {
     window: gtk4::Window,
     card: Card,
     main: glib::MainLoop,
     assistant: Rc<Assistant>,
+    /// For a single `:web` or `:deep` question.
+    other: RefCell<Option<Rc<Assistant>>>,
+    talk: RefCell<Vec<Turn>>,
+    last_ask: RefCell<Option<Ask>>,
+    world: RefCell<World>,
+    /// Place in the history while leafing through it.
+    leafing: Cell<Option<usize>>,
+    /// What was typed but not sent when the bar last closed. Up brings it back.
+    draft: RefCell<Option<String>>,
+    /// The line that waits for a second Enter.
+    confirm: RefCell<Option<String>>,
+    /// Counts edits, so that a slow calculation can tell it is outdated.
+    edits: Cell<u64>,
+    /// A laptop command is running.
+    working: Cell<bool>,
+    shell: RefCell<Option<Rc<Shell>>>,
+    output: RefCell<String>,
     asked_at: Cell<Instant>,
     /// The start of a reply that may turn out to be an action. Not on screen until that is clear.
     held: RefCell<Option<String>>,
@@ -64,6 +106,7 @@ pub fn run(show: bool) {
     app.listen(listener);
     if show { app.show() } else { app.warm_up() }
     app.main.run();
+    app.new_conversation();
     app.assistant.end();
     let _ = std::fs::remove_file(ipc::socket_path());
 }
@@ -94,14 +137,18 @@ impl App {
             window,
             card,
             main: glib::MainLoop::new(None, false),
-            assistant: {
-                let me = me.clone();
-                Assistant::new(move |event| {
-                    if let Some(app) = me.upgrade() {
-                        app.hear(event);
-                    }
-                })
-            },
+            assistant: Self::assistant(me, assistant::NORMAL),
+            other: RefCell::default(),
+            talk: RefCell::default(),
+            last_ask: RefCell::default(),
+            world: RefCell::new(World { history: history::load(), ..World::default() }),
+            leafing: Cell::default(),
+            draft: RefCell::default(),
+            confirm: RefCell::default(),
+            edits: Cell::default(),
+            working: Cell::default(),
+            shell: RefCell::default(),
+            output: RefCell::default(),
             asked_at: Cell::new(Instant::now()),
             held: RefCell::default(),
             stopped: Cell::new(false),
@@ -114,14 +161,28 @@ impl App {
         app
     }
 
+    fn assistant(me: &std::rc::Weak<Self>, kind: Kind) -> Rc<Assistant> {
+        let me = me.clone();
+        Assistant::new(kind, move |event| {
+            if let Some(app) = me.upgrade() {
+                app.hear(event);
+            }
+        })
+    }
+
     fn connect(self: &Rc<Self>, provider: gtk4::CssProvider) {
         let window = &self.window;
-        self.card.on_gone(glib::clone!(#[weak] window, move || window.set_visible(false)));
+        self.card.on_gone(glib::clone!(#[weak(rename_to = app)] self, move || {
+            app.window.set_visible(false);
+            app.away();
+        }));
+        self.card.on_edit(glib::clone!(#[weak(rename_to = app)] self, move || app.edited()));
+        self.card.on_pick(glib::clone!(#[weak(rename_to = app)] self, move || app.enter()));
         window.connect_map(glib::clone!(#[weak(rename_to = app)] self, move |_| app.card.refresh_input_region()));
 
         // A click somewhere else, another panel or the lock screen took the keyboard.
         window.connect_is_active_notify(glib::clone!(#[weak(rename_to = app)] self, move |w| {
-            if !w.is_active() {
+            if !w.is_active() && !app.card.is_pinned() {
                 app.hide();
             }
         }));
@@ -171,6 +232,22 @@ impl App {
                     self.window.clipboard().set_text(&text);
                 }
             }
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
+                if let Some(row) = self.card.picked().filter(|r| !r.alert) {
+                    self.complete(&row);
+                }
+            }
+            gdk::Key::Up | gdk::Key::Down => {
+                let up = key == gdk::Key::Up;
+                if self.leafing.get().is_none() && self.card.is_listing() {
+                    self.card.pick_by(if up { 1 } else { -1 });
+                    self.show_ghost();
+                } else if self.leafing.get().is_some() || self.card.typed().1.is_empty() {
+                    self.leaf(up);
+                } else {
+                    return glib::Propagation::Proceed;
+                }
+            }
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -180,53 +257,14 @@ impl App {
     fn step_back(self: &Rc<Self>) {
         if self.card.has_prefix() {
             self.card.clear();
-        } else if self.assistant.is_busy() {
-            self.stopped.set(true);
-            self.assistant.stop();
+        } else if self.is_busy() {
+            self.stop();
         } else if self.card.has_content() {
             self.card.collapse();
         } else {
             self.card.clear();
             self.hide();
         }
-    }
-
-    fn enter(self: &Rc<Self>) {
-        let (mode, text) = self.card.typed();
-        let text = text.trim();
-        // One question at a time. What is typed meanwhile stays in the input.
-        if text.is_empty() || self.assistant.is_busy() {
-            return;
-        }
-        match mode {
-            Mode::Ask => {
-                // `\/` asks about something that starts with a prefix.
-                let bare = text.strip_prefix('\\').filter(|t| t.starts_with(|c| Mode::from_prefix(c).is_some()));
-                let question = bare.unwrap_or(text);
-                self.begin(mode, question);
-                self.stopped.set(false);
-                self.held.replace(Some(String::new()));
-                self.asked_at.set(Instant::now());
-                self.assistant.ask(question);
-            }
-            Mode::Search => {
-                if let Some(visit) = web::from_typed(text) {
-                    self.begin(mode, text);
-                    self.go(visit);
-                }
-            }
-            Mode::Laptop | Mode::Quip | Mode::Calc | Mode::Shell => {
-                self.begin(mode, text);
-                self.card.transcript().finish("Not built yet: these come in the next step.");
-                self.card.content_changed(false);
-            }
-        }
-    }
-
-    fn begin(&self, mode: Mode, text: &str) {
-        self.card.transcript().begin(mode.sign(), text);
-        self.card.clear();
-        self.card.content_changed(true);
     }
 
     /// News from the assistant.
@@ -252,9 +290,11 @@ impl App {
                     transcript.push(&text);
                 }
             }
+            Event::Searching => transcript.restart(),
             Event::Done => {
                 let held = self.held.take().unwrap_or_default();
                 let stopped = self.stopped.get();
+                let kind = self.other.take().map_or(assistant::NORMAL, |o| o.kind);
                 if !stopped
                     && let Some(visit) = web::from_reply(held.trim().lines().next().unwrap_or(""))
                 {
@@ -262,11 +302,17 @@ impl App {
                     return;
                 }
                 transcript.push(&held);
-                let what = if stopped { "stopped" } else { assistant::MODEL };
+                let what = match (stopped, kind.web) {
+                    (true, _) => "stopped".into(),
+                    (_, true) => format!("{}, web", kind.model),
+                    _ => kind.model.to_string(),
+                };
                 transcript.finish(&format!("{seconds:.1}s · {what}"));
+                self.remember(kind);
             }
             Event::Failed(why) => {
                 transcript.push(&self.held.take().unwrap_or_default());
+                self.other.take();
                 transcript.fail(&why);
             }
         }
@@ -283,19 +329,17 @@ impl App {
         }
         self.card.transcript().finish(&format!("↗ {}", visit.label));
         self.card.content_changed(false);
+        self.leave();
+    }
+
+    /// Done here: go away in a moment, unless the person has already started on something else.
+    fn leave(self: &Rc<Self>) {
         self.card.flash();
         glib::timeout_add_local_once(
             LINGER,
             glib::clone!(#[weak(rename_to = app)] self, move || {
-                // Not if the person has already started on something else.
-                if !app.assistant.is_busy() && app.card.typed().1.is_empty() {
+                if !app.is_busy() && app.card.typed().1.is_empty() && !app.card.has_prefix() && !app.card.is_pinned() {
                     app.hide();
-                    let card = app.card.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(250), move || {
-                        if !card.is_shown() {
-                            card.collapse();
-                        }
-                    });
                 }
             }),
         );
@@ -307,7 +351,17 @@ impl App {
     }
 
     fn new_conversation(&self) {
-        self.assistant.reset();
+        if self.assistant.is_busy() || !self.talk.borrow().is_empty() {
+            self.assistant.reset();
+        }
+        if let Some(other) = self.other.take() {
+            other.reset();
+        }
+        let shell = self.shell.borrow().clone();
+        if let Some(shell) = shell {
+            shell.stop("stopped");
+        }
+        self.talk.take();
         self.held.take();
         self.card.transcript().clear();
         self.card.content_changed(false);
@@ -321,18 +375,40 @@ impl App {
         if let Some(id) = self.forget.take() {
             id.remove();
         }
-        self.window.set_keyboard_mode(KeyboardMode::Exclusive);
+        self.take_keyboard();
         self.card.show_card(fresh);
         if fresh {
             self.window.set_visible(true);
         }
-        if let Some(g) = self.grabber.borrow_mut().as_mut() {
-            g.hold(&self.window);
-        }
+        self.hold_focus();
         self.follow_windows();
         self.prepare();
+        self.world.borrow_mut().apps.clear(); // looked up again when needed: something may have been installed
         if self.trace {
             self.trace_first_frame();
+        }
+    }
+
+    fn take_keyboard(&self) {
+        let mode = if self.card.is_pinned() { KeyboardMode::OnDemand } else { KeyboardMode::Exclusive };
+        self.window.set_keyboard_mode(mode);
+    }
+
+    fn hold_focus(&self) {
+        if let Some(g) = self.grabber.borrow_mut().as_mut() {
+            if self.card.is_pinned() { g.release() } else { g.hold(&self.window) }
+        }
+    }
+
+    /// Pinned: other windows can be used while the card stays.
+    fn set_pinned(&self, on: bool) {
+        if on == self.card.is_pinned() {
+            return;
+        }
+        self.card.set_pinned(on);
+        if self.card.is_shown() {
+            self.take_keyboard();
+            self.hold_focus();
         }
     }
 
@@ -355,6 +431,20 @@ impl App {
             id.remove();
         }
         self.card.hide_card();
+    }
+
+    /// Off the screen. The next opening starts afresh, unless an answer is still on its way.
+    fn away(self: &Rc<Self>) {
+        self.set_pinned(false);
+        let (mode, text) = self.card.typed();
+        if !text.trim().is_empty() {
+            self.draft.replace(Some(mode.join(&text)));
+        }
+        self.card.clear();
+        if !self.is_busy() {
+            self.new_conversation();
+            self.card.collapse();
+        }
     }
 
     /// Show the empty, invisible surface once, so that the first real key press doesn't pay for the start-up work.
@@ -381,6 +471,7 @@ impl App {
             glib::clone!(#[weak(rename_to = app)] self, #[upgrade_or] ControlFlow::Break, move |line| {
                 match line {
                     Some(line) if !line.starts_with("openwindow>>") => ControlFlow::Continue,
+                    Some(_) if app.card.is_pinned() => ControlFlow::Continue,
                     Some(_) => {
                         // hide() would remove this very source, so let go of it first.
                         app.events.take();

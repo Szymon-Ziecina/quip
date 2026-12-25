@@ -13,10 +13,16 @@ pub const FAST_EFFECTS: Curve = Curve { p: [0.31, 0.94, 0.34, 1.00], ms: 150.0 }
 pub const DEFAULT_EFFECTS: Curve = Curve { p: [0.34, 0.80, 0.34, 1.00], ms: 200.0 };
 pub const LEAVING: Curve = Curve { p: [0.30, 0.00, 0.80, 0.15], ms: 200.0 };
 
+/// Even, for things that keep their own timing: eight rows 20 ms apart, 150 ms each.
+pub const LIST: Curve = Curve { p: [0.0, 0.0, 1.0, 1.0], ms: 290.0 };
 /// Wallpaper colours change slowly enough to be pleasant.
 pub const THEME: Curve = Curve { p: [0.34, 0.80, 0.34, 1.00], ms: 400.0 };
 
 impl Curve {
+    pub fn length(&self) -> f64 {
+        self.ms
+    }
+
     fn axis(a: f64, b: f64, s: f64) -> f64 {
         let r = 1.0 - s;
         3.0 * r * r * s * a + 3.0 * r * s * s * b + s * s * s

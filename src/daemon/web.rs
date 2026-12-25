@@ -21,6 +21,11 @@ const ENGINES: &[(&[&str], &str, &str)] = &[
     (&["shopping"], "shopping", "https://www.google.com/search?udm=28&q=%s"),
 ];
 
+/// What to type after `?`, and what it searches.
+pub fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ENGINES.iter().filter(|(k, ..)| k[0] != "shopping").map(|(keys, name, _)| (keys[0], if keys[0] == "wikipl" { "wikipedia, Polish" } else { *name }))
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Visit {
     pub url: String,
@@ -72,6 +77,12 @@ pub fn from_reply(line: &str) -> Option<Visit> {
     let (engine, words) = line.strip_prefix("@search ")?.split_once('|')?;
     let engine = engine.trim().to_lowercase();
     search(&engine, words).or_else(|| search("web", words))
+}
+
+/// The same question on claude.ai.
+pub fn claude(question: &str) -> Visit {
+    let short: String = question.chars().take(1500).collect();
+    Visit { url: format!("https://claude.ai/new?q={}", encode(&short)), label: "claude.ai".into() }
 }
 
 /// What was typed after `?`.

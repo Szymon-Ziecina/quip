@@ -2,6 +2,7 @@
 //!
 //! The surface around it never changes size. Only the card inside it grows, moves and fades.
 use crate::anim::{self, Anim};
+use crate::commands::Row;
 use crate::prefix::Mode;
 use crate::theme::Theme;
 use crate::transcript::Transcript;
@@ -22,9 +23,15 @@ const SHRINK: f64 = 0.04;
 /// Left edge of the prompt, and of the text after it.
 const SIGN_X: i32 = 20;
 const TEXT_X: i32 = 40;
+/// The command list.
+const ROW: f64 = 34.0;
+const ROWS: usize = 8;
+const LIST_TOP: f64 = 10.0;
 const FONT: &str = "JetBrainsMono Nerd Font";
 /// Six lines, then the input scrolls.
 const INPUT_MAX: &str = "0\n0\n0\n0\n0\n0";
+/// The rows of the list coming in, timed evenly.
+const PARADE: anim::Curve = anim::LIST;
 const BLINK_HOLD: u64 = 560;
 /// Stop blinking (and drawing) when nobody has typed for a while.
 const BLINKS: u32 = 16;
@@ -46,6 +53,23 @@ mod imp {
         pub follow: Cell<bool>,
         pub collapsed: Cell<bool>,
         flash: Cell<Anim>,
+        /// The list above the input. Row 0 is the best match and stands right above it.
+        pub rows: RefCell<Vec<Row>>,
+        pub listing: Cell<bool>,
+        pub picked: Cell<usize>,
+        /// 0 = conversation, 1 = list.
+        mix: Cell<Anim>,
+        highlight: Cell<Anim>,
+        list_scroll: Cell<Anim>,
+        /// Runs once when the list opens, for the rows coming in one after another.
+        arrive: Cell<Anim>,
+        ghost: RefCell<String>,
+        note: RefCell<Option<String>>,
+        note_timer: RefCell<Option<glib::SourceId>>,
+        pub pinned: Cell<bool>,
+        wheel: Cell<f64>,
+        pub on_edit: OnceCell<Box<dyn Fn()>>,
+        pub on_pick: OnceCell<Box<dyn Fn()>>,
         pub mode: Cell<Mode>,
         old_mode: Cell<Mode>,
         sign: Cell<Anim>,
@@ -82,6 +106,20 @@ mod imp {
                 follow: Cell::new(true),
                 collapsed: Cell::new(false),
                 flash: Cell::new(Anim::new(0.0)),
+                rows: RefCell::default(),
+                listing: Cell::new(false),
+                picked: Cell::new(0),
+                mix: Cell::new(Anim::new(0.0)),
+                highlight: Cell::new(Anim::new(0.0)),
+                list_scroll: Cell::new(Anim::new(0.0)),
+                arrive: Cell::new(Anim::new(1.0)),
+                ghost: RefCell::default(),
+                note: RefCell::default(),
+                note_timer: RefCell::default(),
+                pinned: Cell::new(false),
+                wheel: Cell::new(0.0),
+                on_edit: OnceCell::new(),
+                on_pick: OnceCell::new(),
                 mode: Cell::default(),
                 old_mode: Cell::default(),
                 sign: Cell::new(Anim::new(1.0)),
@@ -137,6 +175,7 @@ mod imp {
                 glib::Propagation::Proceed
             }));
             self.view.add_controller(wheel);
+            self.watch_list();
             self.view.vadjustment().connect_value_changed(glib::clone!(#[weak] obj, move |_| obj.queue_draw()));
 
             let buffer = self.text.buffer();
@@ -180,21 +219,26 @@ mod imp {
             let line = self.line_height();
             let pad = (BAR - line) as f64 / 2.0;
             let wanted = (tall.max(line) as f64 + pad * 2.0).max(BAR as f64);
-            let content = if self.collapsed.get() || self.transcript.is_empty() {
+            let talk = if self.collapsed.get() || self.transcript.is_empty() {
                 0.0
             } else {
                 let (_, full, _, _) = self.transcript.root.measure(gtk4::Orientation::Vertical, WIDTH);
                 (full as f64).min(self.max_height() as f64 - wanted)
+            };
+            let content = if self.listing.get() {
+                LIST_TOP + ROW * self.rows.borrow().len().min(ROWS) as f64
+            } else {
+                talk
             };
             if wanted != self.bar.get().target() || content != self.content.get().target() {
                 self.go(&self.bar, wanted, anim::DEFAULT_SPATIAL);
                 self.go(&self.content, content, anim::DEFAULT_SPATIAL);
                 self.update_input_region(w, h, wanted + content);
             }
-            if content > 0.0 {
-                self.full.set(content);
+            if talk > 0.0 {
+                self.full.set(talk);
             }
-            let visible = content > 0.0 || self.content.get().moving();
+            let visible = !self.transcript.is_empty() && (talk > 0.0 || self.content.get().moving());
             self.view.set_child_visible(visible);
             if visible {
                 // Hung from the top edge of the card, at its final height: text never jumps while the card grows.
@@ -247,13 +291,38 @@ mod imp {
 
             snap.push_rounded_clip(&gsk::RoundedRect::from_rect(rect, RADIUS));
             snap.append_color(&theme.card, &rect);
-            if tall > bar && self.view.is_child_visible() {
-                self.draw_content(snap, &theme, graphene::Rect::new(left, bottom - tall, WIDTH as f32, tall - bar));
+            if tall > bar {
+                let area = graphene::Rect::new(left, bottom - tall, WIDTH as f32, tall - bar);
+                let mix = self.mix.get().at(now).clamp(0.0, 1.0);
+                if mix < 1.0 && self.view.is_child_visible() {
+                    snap.push_opacity(1.0 - mix);
+                    self.draw_content(snap, &theme, area);
+                    snap.pop();
+                }
+                if mix > 0.0 {
+                    snap.push_clip(&area);
+                    snap.push_opacity(mix);
+                    self.draw_list(snap, &theme, left, bottom - bar, now);
+                    snap.pop();
+                    snap.pop();
+                }
             }
             let line = self.line_height() as f32;
             let first = bottom - bar + (BAR as f32 - line) / 2.0;
             self.draw_sign(snap, &theme, left + SIGN_X as f32, first, now);
             self.draw_input(snap, &theme, left + TEXT_X as f32, first, now);
+            if self.pinned.get() {
+                let icon = self.layout("keep");
+                let mut font = pango::FontDescription::from_string("Material Symbols Rounded");
+                font.set_absolute_size(17.0 * pango::SCALE as f64);
+                icon.set_font_description(Some(&font));
+                let (w, h) = icon.pixel_size();
+                snap.save();
+                let (x, y) = (left + (WIDTH - 14 - w) as f32, bottom - (BAR + h) as f32 / 2.0);
+                snap.translate(&graphene::Point::new(x, y));
+                snap.append_layout(&icon, &theme.accent);
+                snap.restore();
+            }
             let flash = self.flash.get().at(now) as f32;
             if flash > 0.0 {
                 snap.append_color(&theme.accent.with_alpha(flash), &rect);
@@ -289,6 +358,171 @@ mod imp {
             snap.pop();
         }
 
+        /// Upwards from `bottom`.
+        fn draw_list(&self, snap: &gtk4::Snapshot, theme: &Theme, left: f32, bottom: f32, now: i64) {
+            let rows = self.rows.borrow();
+            let scroll = self.list_scroll.get().at(now);
+            let row = ROW as f32;
+            let top = |i: f64| bottom - ((i + 1.0 - scroll) * ROW) as f32;
+            let box_ = graphene::Rect::new(left + 8.0, top(self.highlight.get().at(now)), WIDTH as f32 - 16.0, row);
+            snap.push_rounded_clip(&gsk::RoundedRect::from_rect(box_, row / 2.0));
+            snap.append_color(&theme.selected, &box_);
+            snap.pop();
+            // 0..1 stands for the time the whole parade takes: 20 ms per row and 150 ms for each.
+            let clock = self.arrive.get().at(now) * PARADE.length();
+            let text = |t: &str, small: bool, color: gdk::RGBA, x: f32, y: f32, room: f32| -> f32 {
+                let layout = self.layout(t);
+                if small {
+                    let mut font = layout.font_description().unwrap_or_default();
+                    font.set_absolute_size(11.0 * pango::SCALE as f64);
+                    layout.set_font_description(Some(&font));
+                }
+                let (w, h) = layout.pixel_size();
+                if w as f32 > room {
+                    layout.set_width((room.max(0.0) * pango::SCALE as f32) as i32);
+                    layout.set_ellipsize(pango::EllipsizeMode::End);
+                    layout.set_height(-1);
+                }
+                snap.save();
+                snap.translate(&graphene::Point::new(x, y + (row - h as f32) / 2.0));
+                snap.append_layout(&layout, &color);
+                snap.restore();
+                (w as f32).min(room)
+            };
+            for (i, r) in rows.iter().enumerate() {
+                let place = i as f64 - scroll;
+                if !(-1.0..=ROWS as f64).contains(&place) {
+                    continue;
+                }
+                let come = ((clock - place.max(0.0) * 20.0) / 150.0).clamp(0.0, 1.0);
+                if come <= 0.0 {
+                    continue;
+                }
+                snap.push_opacity(come);
+                let y = top(i as f64) + 6.0 * (1.0 - come as f32);
+                let (start, end) = (left + SIGN_X as f32, left + (WIDTH - SIGN_X) as f32);
+                let accent = if r.alert { theme.error } else { theme.accent };
+                let help = self.layout(&r.help).pixel_size().0 as f32 * 11.0 / 13.0;
+                let room = end - start - if r.help.is_empty() { 0.0 } else { help + 16.0 };
+                let mut x = start;
+                x += text(r.mode.sign(), false, accent, x, y, 20.0) + if r.mode == Mode::Ask { 8.0 } else { 2.0 };
+                x += text(&r.name, false, if r.alert { theme.error } else { theme.text }, x, y, room - (x - start));
+                if !r.args.is_empty() {
+                    text(&r.args, false, theme.quiet, x + 8.0, y, room - (x + 8.0 - start));
+                }
+                text(&r.help, true, if r.alert { theme.error } else { theme.quiet }, end - help, y, help + 4.0);
+                snap.pop();
+            }
+        }
+
+        fn watch_list(&self) {
+            let obj = self.obj();
+            let over = |obj: &super::Card, x: f64, y: f64| -> Option<usize> {
+                let me = obj.imp();
+                let from = (obj.height() - MARGIN) as f64 - me.bar.get().target() - y;
+                let left = (obj.width() - MARGIN - WIDTH) as f64;
+                if !me.listing.get() || from < 0.0 || from >= ROW * ROWS as f64 || x < left || x > left + WIDTH as f64 {
+                    return None;
+                }
+                let i = (from / ROW + me.list_scroll.get().target()) as usize;
+                (i < me.rows.borrow().len()).then_some(i)
+            };
+            let last = Cell::new((0.0, 0.0));
+            let motion = gtk4::EventControllerMotion::new();
+            motion.connect_motion(glib::clone!(#[weak] obj, move |_, x, y| {
+                // Only a mouse that really moves, not the list moving under it.
+                if last.replace((x, y)) != (x, y) && let Some(i) = over(&obj, x, y) {
+                    obj.imp().pick(i);
+                }
+            }));
+            obj.add_controller(motion);
+            let click = gtk4::GestureClick::new();
+            click.connect_released(glib::clone!(#[weak] obj, move |_, _, x, y| {
+                if let Some(i) = over(&obj, x, y) {
+                    obj.imp().pick(i);
+                    if let Some(f) = obj.imp().on_pick.get() {
+                        f();
+                    }
+                }
+            }));
+            obj.add_controller(click);
+            let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            wheel.connect_scroll(glib::clone!(#[weak] obj, #[upgrade_or] glib::Propagation::Proceed, move |c, _, dy| {
+                let me = obj.imp();
+                if !me.listing.get() {
+                    return glib::Propagation::Proceed;
+                }
+                let lines = if c.unit() == gdk::ScrollUnit::Wheel { dy } else { dy / 30.0 };
+                let sum = me.wheel.get() - lines;
+                me.wheel.set(sum.fract());
+                me.pick_by(sum.trunc() as i32);
+                glib::Propagation::Stop
+            }));
+            obj.add_controller(wheel);
+        }
+
+        pub fn pick_by(&self, by: i32) {
+            let len = self.rows.borrow().len();
+            if len > 0 {
+                self.pick((self.picked.get() as i32 + by).clamp(0, len as i32 - 1) as usize);
+            }
+        }
+
+        pub fn pick(&self, i: usize) {
+            self.picked.set(i);
+            self.go(&self.highlight, i as f64, anim::FAST_EFFECTS);
+            let first = self.list_scroll.get().target();
+            let to = first.min(i as f64).max(i as f64 - (ROWS - 1) as f64);
+            self.go(&self.list_scroll, to, anim::DEFAULT_EFFECTS);
+        }
+
+        /// An empty list goes away.
+        pub fn set_rows(&self, rows: Vec<Row>) {
+            let on = !rows.is_empty();
+            let was = self.listing.replace(on);
+            if on {
+                self.rows.replace(rows);
+                self.picked.set(0);
+                self.list_scroll.set(Anim::new(0.0));
+                if was {
+                    self.go(&self.highlight, 0.0, anim::FAST_EFFECTS);
+                } else {
+                    self.highlight.set(Anim::new(0.0));
+                    self.arrive.set(Anim::new(0.0));
+                    self.go(&self.arrive, 1.0, PARADE);
+                }
+            }
+            if on != was {
+                self.view.set_can_target(!on);
+                self.go(&self.mix, if on { 1.0 } else { 0.0 }, anim::FAST_EFFECTS);
+            }
+            self.obj().queue_resize();
+        }
+
+        pub fn set_ghost(&self, ghost: String) {
+            self.ghost.replace(ghost);
+            self.obj().queue_draw();
+        }
+
+        /// A word in the empty input, for a moment.
+        pub fn say(&self, note: &str) {
+            self.note.replace(Some(note.into()));
+            self.hint.set(Anim::new(0.0));
+            self.go(&self.hint, 1.0, anim::DEFAULT_EFFECTS);
+            let obj = self.obj();
+            let end = glib::clone!(#[weak] obj, move || {
+                let me = obj.imp();
+                me.note_timer.take();
+                me.note.take();
+                me.hint.set(Anim::new(0.0));
+                me.go(&me.hint, 1.0, anim::DEFAULT_EFFECTS);
+            });
+            let id = glib::timeout_add_local_once(std::time::Duration::from_millis(1800), end);
+            if let Some(old) = self.note_timer.replace(Some(id)) {
+                old.remove();
+            }
+        }
+
         fn draw_sign(&self, snap: &gtk4::Snapshot, theme: &Theme, x: f32, y: f32, now: i64) {
             let t = self.sign.get().at(now) as f32;
             let sign = |mode: Mode, alpha: f32, dy: f32| {
@@ -312,7 +546,9 @@ mod imp {
             if hint > 0.0 && buffer.char_count() == 0 {
                 snap.save();
                 snap.translate(&graphene::Point::new(x + cell + 5.0, y));
-                snap.append_layout(&self.layout(self.mode.get().hint()), &theme.quiet.with_alpha(hint * 0.6));
+                let note = self.note.borrow();
+                let (words, strength) = note.as_deref().map_or((self.mode.get().hint(), 0.6), |n| (n, 1.0));
+                snap.append_layout(&self.layout(words), &theme.quiet.with_alpha(hint * strength));
                 snap.restore();
             }
 
@@ -324,6 +560,21 @@ mod imp {
                     self.go(value, to, anim::FAST_EFFECTS);
                 }
             }
+
+            // What Tab would add, right where it would go.
+            let ghost = self.ghost.borrow();
+            let ghost = if hint == 0.0 && buffer.cursor_position() == buffer.char_count() { ghost.as_str() } else { "" };
+            let draw_ghost = |color: gdk::RGBA| {
+                if !ghost.is_empty() {
+                    snap.save();
+                    snap.translate(&graphene::Point::new(x + cx as f32, y + cy as f32));
+                    snap.append_layout(&self.layout(ghost), &color);
+                    snap.restore();
+                }
+            };
+            snap.push_clip(&graphene::Rect::new(x, y - 20.0, (WIDTH - TEXT_X - SIGN_X) as f32, 200.0));
+            draw_ghost(theme.quiet.with_alpha(0.6));
+            snap.pop();
 
             if buffer.has_selection() {
                 obj.snapshot_child(&self.scroll, snap);
@@ -354,6 +605,7 @@ mod imp {
                 );
                 obj.snapshot_child(&self.scroll, snap);
                 snap.pop();
+                draw_ghost(theme.on_accent);
                 snap.pop();
                 snap.pop();
             }
@@ -409,6 +661,13 @@ mod imp {
             }
             self.wake_cursor();
             self.obj().queue_resize();
+            self.tell();
+        }
+
+        fn tell(&self) {
+            if let Some(f) = self.on_edit.get() {
+                f();
+            }
         }
 
         pub fn set_mode(&self, mode: Mode) {
@@ -421,6 +680,7 @@ mod imp {
             self.hint.set(Anim::new(0.0));
             self.go(&self.hint, 1.0, anim::DEFAULT_EFFECTS);
             self.wake_cursor();
+            self.tell();
         }
 
         // ---- cursor ----
@@ -491,10 +751,11 @@ mod imp {
             self.go(value, to, curve);
         }
 
-        fn all(&self) -> [&Cell<Anim>; 12] {
+        fn all(&self) -> [&Cell<Anim>; 16] {
             [
                 &self.sign, &self.place, &self.alpha, &self.bar, &self.cursor_x, &self.cursor_y, &self.blink,
                 &self.hint, &self.fade, &self.content, &self.scroll_to, &self.flash,
+                &self.mix, &self.highlight, &self.list_scroll, &self.arrive,
             ]
         }
 
@@ -653,6 +914,61 @@ impl Card {
     pub fn clear(&self) {
         self.imp().text.buffer().set_text("");
         self.imp().set_mode(Mode::Ask);
+    }
+
+    /// The text or the prefix changed.
+    pub fn on_edit(&self, f: impl Fn() + 'static) {
+        let _ = self.imp().on_edit.set(Box::new(f));
+    }
+
+    /// A row was clicked.
+    pub fn on_pick(&self, f: impl Fn() + 'static) {
+        let _ = self.imp().on_pick.set(Box::new(f));
+    }
+
+    pub fn set_input(&self, mode: Mode, text: &str) {
+        let me = self.imp();
+        // The mode first: otherwise text that starts with a prefix character would be read as one.
+        if mode != Mode::Ask {
+            me.set_mode(mode);
+        }
+        me.text.buffer().set_text(text);
+        me.set_mode(mode);
+        me.text.buffer().place_cursor(&me.text.buffer().end_iter());
+    }
+
+    pub fn set_rows(&self, rows: Vec<Row>) {
+        self.imp().set_rows(rows);
+    }
+
+    pub fn picked(&self) -> Option<Row> {
+        let me = self.imp();
+        me.listing.get().then(|| me.rows.borrow().get(me.picked.get()).cloned()).flatten()
+    }
+
+    pub fn pick_by(&self, by: i32) {
+        self.imp().pick_by(by);
+    }
+
+    pub fn is_listing(&self) -> bool {
+        self.imp().listing.get()
+    }
+
+    pub fn set_ghost(&self, ghost: String) {
+        self.imp().set_ghost(ghost);
+    }
+
+    pub fn say(&self, note: &str) {
+        self.imp().say(note);
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.imp().pinned.get()
+    }
+
+    pub fn set_pinned(&self, on: bool) {
+        self.imp().pinned.set(on);
+        self.queue_draw();
     }
 
     pub fn typed(&self) -> (Mode, String) {

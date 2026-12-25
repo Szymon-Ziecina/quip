@@ -23,12 +23,24 @@ impl Mode {
         })
     }
 
+    /// A stored line, such as `/vol 40`, back into prompt and text.
+    pub fn split(line: &str) -> (Self, &str) {
+        match line.chars().next().and_then(Self::from_prefix) {
+            Some(mode) => (mode, &line[1..]),
+            None => (Self::Ask, line),
+        }
+    }
+
+    pub fn join(self, text: &str) -> String {
+        if self == Self::Ask { text.into() } else { format!("{}{text}", self.sign()) }
+    }
+
     /// Quiet text in the empty input.
     pub fn hint(self) -> &'static str {
         match self {
             Self::Ask => "Ask anything",
             Self::Laptop => "Do something on the laptop",
-            Self::Quip => "Quip",
+            Self::Quip => "Quip and the conversation",
             Self::Search => "Search the web",
             Self::Calc => "Calculate",
             Self::Shell => "Run in the shell",

@@ -25,6 +25,8 @@ struct Entry {
     spinner: gtk4::Label,
     footer: gtk4::Label,
     source: String,
+    /// Output of a program: shown as it is.
+    plain: bool,
     /// Where each piece that is still fading begins, and when it came.
     fresh: Vec<(usize, i64)>,
     streaming: bool,
@@ -115,7 +117,11 @@ impl Entry {
 
     fn update(&mut self, theme: &Theme, now: i64) {
         self.fresh.retain(|(_, t)| now - t < FADE);
-        let blocks = markdown::blocks(&self.source);
+        let blocks = match self.source.trim_end().len() {
+            0 if self.plain => vec![],
+            n if self.plain => vec![Block::Code(0..n)],
+            _ => markdown::blocks(&self.source),
+        };
         for (i, block) in blocks.iter().enumerate() {
             let (kind, runs) = match block {
                 Block::Text(r) => (Kind::Text, markdown::inline(&self.source, r.clone(), self.streaming)),
@@ -220,14 +226,17 @@ impl Transcript {
     }
 
     /// `sign` is the prompt the question was asked with.
-    pub fn begin(&self, sign: &str, question: &str) {
+    pub fn begin(&self, sign: &str, question: &str, plain: bool) {
         let mut entries = self.entries.borrow_mut();
         let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         if !entries.is_empty() {
             frame.set_margin_top(14);
         }
         let asked = label("question");
-        asked.set_label(&format!("{sign} {question}"));
+        // Pasted pages of text would push the answer off the card.
+        let short: String = question.chars().take(300).collect();
+        let dots = if short.len() < question.len() { "…" } else { "" };
+        asked.set_label(&format!("{sign} {short}{dots}"));
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         let spinner = label("spinner");
         spinner.set_label(SPINNER[0]);
@@ -240,7 +249,7 @@ impl Transcript {
         body.set_visible(false);
         self.root.append(&frame);
         entries.push(Entry {
-            frame, body, spinner, footer, source: String::new(), fresh: Vec::new(), streaming: true, shown: Vec::new(),
+            frame, body, spinner, footer, source: String::new(), plain, fresh: Vec::new(), streaming: true, shown: Vec::new(),
         });
         drop(entries);
         self.start_spinner();
@@ -255,11 +264,24 @@ impl Transcript {
                 return;
             }
             let now = glib::monotonic_time();
-            e.fresh.push((e.source.len(), now));
+            if !e.plain {
+                e.fresh.push((e.source.len(), now));
+            }
             e.source.push_str(text);
             e.body.set_visible(true);
             e.update(theme, now);
         });
+    }
+
+    /// Take the answer so far back and wait again.
+    pub fn restart(&self) {
+        self.last(|e, theme| {
+            e.source.clear();
+            e.fresh.clear();
+            e.update(theme, glib::monotonic_time());
+            e.body.set_visible(false);
+        });
+        self.start_spinner();
     }
 
     pub fn finish(&self, footer: &str) {
@@ -299,6 +321,15 @@ impl Transcript {
 
     pub fn last_answer(&self) -> Option<String> {
         self.entries.borrow().iter().rev().find(|e| !e.source.is_empty()).map(|e| e.source.clone())
+    }
+
+    /// The code blocks of the last answer.
+    pub fn last_code(&self) -> Option<String> {
+        let source = self.last_answer()?;
+        let blocks = markdown::blocks(&source);
+        let code: Vec<&str> =
+            blocks.iter().filter_map(|b| if let Block::Code(r) = b { Some(&source[r.clone()]) } else { None }).collect();
+        (!code.is_empty()).then(|| code.join("\n\n"))
     }
 
     /// Text marked with the mouse.

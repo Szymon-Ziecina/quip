@@ -13,7 +13,11 @@ pub fn follow(stream: UnixStream, mut each: impl FnMut(Option<&str>) -> ControlF
     let mut line = Vec::new();
     let when = glib::IOCondition::IN | glib::IOCondition::HUP;
     Some(glib_unix::unix_fd_add_local(fd, when, move |_, _| {
-        loop {
+        // A flood of lines must not freeze the window, so take a break now and then.
+        let mut count = 0;
+        // What is already buffered has to go out first: nothing would wake us up for it.
+        while count < 200 || !reader.buffer().is_empty() {
+            count += 1;
             match reader.read_until(b'\n', &mut line) {
                 Ok(_) if line.ends_with(b"\n") => {
                     let flow = each(Some(String::from_utf8_lossy(&line).trim_end()));
@@ -30,5 +34,6 @@ pub fn follow(stream: UnixStream, mut each: impl FnMut(Option<&str>) -> ControlF
                 }
             }
         }
+        ControlFlow::Continue
     }))
 }

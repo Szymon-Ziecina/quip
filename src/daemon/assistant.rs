@@ -9,12 +9,24 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 
-pub const MODEL: &str = "haiku";
+/// Which model, and whether it may search the web. It never gets any other tool.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kind {
+    pub model: &'static str,
+    pub web: bool,
+}
+
+pub const NORMAL: Kind = Kind { model: "haiku", web: false };
+pub const WEB: Kind = Kind { model: "haiku", web: true };
+pub const DEEP: Kind = Kind { model: "sonnet", web: false };
+
 const PROMPT: &str = include_str!("../../assistant/system-prompt.txt");
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Text(String),
+    /// It went off to search. What it said so far was only small talk.
+    Searching,
     Done,
     /// Something went wrong. One plain line for the person.
     Failed(String),
@@ -27,14 +39,15 @@ struct Running {
 }
 
 pub struct Assistant {
+    pub kind: Kind,
     running: RefCell<Option<Running>>,
     busy: Cell<bool>,
     on_event: Box<dyn Fn(Event)>,
 }
 
 impl Assistant {
-    pub fn new(on_event: impl Fn(Event) + 'static) -> Rc<Self> {
-        Rc::new(Self { running: RefCell::default(), busy: Cell::new(false), on_event: Box::new(on_event) })
+    pub fn new(kind: Kind, on_event: impl Fn(Event) + 'static) -> Rc<Self> {
+        Rc::new(Self { kind, running: RefCell::default(), busy: Cell::new(false), on_event: Box::new(on_event) })
     }
 
     pub fn is_busy(&self) -> bool {
@@ -50,14 +63,17 @@ impl Assistant {
         let (input, stdin) = UnixStream::pair()?;
         let local = glib::home_dir().join(".local/bin/claude");
         let mut c = Command::new(if local.exists() { local.as_os_str() } else { "claude".as_ref() });
-        c.args(["-p", "--model", MODEL, "--system-prompt", PROMPT, "--setting-sources", "", "--strict-mcp-config"])
-            .args(["--tools", "", "--disable-slash-commands", "--no-session-persistence"])
+        c.args(["-p", "--model", self.kind.model, "--system-prompt", PROMPT, "--setting-sources", "", "--strict-mcp-config"])
+            .args(["--tools", if self.kind.web { "WebSearch" } else { "" }, "--disable-slash-commands", "--no-session-persistence"])
             .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
             .arg("--include-partial-messages")
             .current_dir("/")
             .stdin(Stdio::from(OwnedFd::from(stdin)))
             .stdout(Stdio::from(OwnedFd::from(theirs)))
             .stderr(Stdio::null());
+        if self.kind.web {
+            c.args(["--allowedTools", "WebSearch"]);
+        }
         for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("CLAUDE")) {
             c.env_remove(key);
         }
@@ -89,7 +105,7 @@ impl Assistant {
         if !self.busy.get() {
             return; // the tail of something already stopped
         }
-        if !matches!(event, Event::Text(_)) {
+        if !matches!(event, Event::Text(_) | Event::Searching) {
             self.busy.set(false);
         }
         (self.on_event)(event);
@@ -147,6 +163,9 @@ fn understand(line: &str) -> Option<Event> {
     let v: Value = serde_json::from_str(line).ok()?;
     match v["type"].as_str()? {
         "stream_event" => {
+            if v["event"]["content_block"]["type"] == "tool_use" {
+                return Some(Event::Searching);
+            }
             let delta = &v["event"]["delta"];
             (delta["type"] == "text_delta").then(|| Event::Text(delta["text"].as_str().unwrap_or("").into()))
         }
