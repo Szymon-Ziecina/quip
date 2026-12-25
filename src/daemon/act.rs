@@ -1,7 +1,7 @@
 //! What Enter does, and what the list shows on the way there.
 use super::*;
 use crate::commands::{self, Row};
-use crate::{config, shell};
+use crate::{config, manual, shell};
 use crate::{calc, laptop};
 
 /// Time for the leaving animation, before a screenshot.
@@ -206,6 +206,10 @@ impl App {
         if self.is_busy() && !always {
             return;
         }
+        let help = row.as_ref().map_or(mode == Mode::Ask && text.eq_ignore_ascii_case("help"), |r| r.mode == Mode::Quip && r.fill == "help");
+        if help {
+            return self.guide();
+        }
         match mode {
             Mode::Ask => {
                 self.note_in_history(mode, &text);
@@ -241,6 +245,14 @@ impl App {
             Mode::Laptop => self.laptop(&line),
             Mode::Quip => self.quip(&line),
         }
+    }
+
+    /// The general help. It doesn't need the assistant, so it is there at once and offline.
+    fn guide(&self) {
+        self.begin(Mode::Quip, "help", false);
+        self.card.transcript().push(manual::GUIDE);
+        self.card.transcript().finish("");
+        self.card.content_changed(false);
     }
 
     /// The assistant was asked to change settings. Quip checks and writes them itself.

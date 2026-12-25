@@ -2,7 +2,9 @@
 name = "quip"
 version = "0.1.0"
 edition = "2024"
-description = "A tiny AI bar for one laptop"
+description = "A tiny AI bar for Hyprland"
+repository = "https://github.com/Szymon-Ziecina/quip"
+readme = "README.md"
 publish = false
 
 [[bin]]

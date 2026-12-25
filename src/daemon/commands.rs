@@ -62,7 +62,7 @@ pub const COMMANDS: &[Command] = &[
     c(L, "claude", "", "The full Claude app"),
     Command { also: &["terminal"], ..c(L, "term", "", "Terminal") },
     c(L, "kill", "name", "Close a program"),
-    Command { also: &["?"], ..c(Q, "help", "[word]", "All commands, searchable") },
+    Command { also: &["?"], ..c(Q, "help", "[word]", "How I work, or find a command") },
     c(Q, "new", "", "Forget the conversation"),
     c(Q, "web", "question", "Answer from a web search"),
     c(Q, "deep", "question", "Ask a stronger model"),
@@ -188,6 +188,10 @@ pub fn suggest(mode: Mode, line: &str, world: &World) -> Vec<Row> {
             if !spaced || rest.is_empty() {
                 rows.extend(engines().filter(|(k, n)| k.starts_with(word) || (word.len() > 1 && n.starts_with(word))).map(|(k, n)| row(k, "", n, true)));
             }
+            // "help" works after every prefix. "help me move" is still a search.
+            if rest.is_empty() && "help".starts_with(&word.to_lowercase()) {
+                rows.insert(if word.len() == 4 { 0 } else { rows.len() }, general_help());
+            }
             // An engine typed in full is meant as one.
             if engines().any(|(k, _)| k == word) && rows.len() > 1 {
                 rows.swap(0, 1);
@@ -228,11 +232,20 @@ pub fn suggest(mode: Mode, line: &str, world: &World) -> Vec<Row> {
                 let row = Row { mode, fill, name: n.clone(), args: rest.into(), help: "your command".into(), ready: true, ..Row::default() };
                 Some((fit(word, n)? + 1, row))
             });
-            best(commands.chain(own).chain(apps))
+            let mut rows = best(commands.chain(own).chain(apps));
+            if mode == L && word.eq_ignore_ascii_case("help") && rest.is_empty() {
+                rows.insert(0, general_help());
+            }
+            rows
         }
     }
 }
 
+fn general_help() -> Row {
+    Row { mode: Q, fill: "help".into(), name: "help".into(), help: "How I work".into(), ready: true, ..Row::default() }
+}
+
+/// The commands that have to do with a word, or all of them.
 fn help(word: &str) -> Vec<Row> {
     let filter = word.to_lowercase();
     let mut rows: Vec<Row> = COMMANDS
@@ -324,6 +337,9 @@ mod tests {
 
     #[test]
     fn help_and_history() {
+        let row = &suggest(Mode::Search, "help", &world())[0];
+        assert!(*row == general_help() && suggest(L, "help", &world())[0] == *row);
+        assert!(suggest(Mode::Search, "help me move", &world()).iter().all(|r| r.mode == Mode::Search));
         assert!(suggest(Q, "help ", &world()).len() > 45);
         assert!(suggest(Q, "help wallpaper", &world()).iter().any(|r| r.name == "wall"));
         let h = suggest(Q, "history ", &world());

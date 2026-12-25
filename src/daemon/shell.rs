@@ -1,4 +1,4 @@
-//! `$`: run what the person typed, with fish, in the home folder. Nothing else ever gets here.
+//! `$`: run what the person typed, with fish or else the login shell, in the home folder. Nothing else ever gets here.
 use crate::lines;
 use gtk4::glib::{self, ControlFlow};
 use std::cell::RefCell;
@@ -44,10 +44,17 @@ fn plain(line: &str) -> String {
     out
 }
 
+fn program() -> std::ffi::OsString {
+    match glib::find_program_in_path("fish") {
+        Some(fish) => fish.into(),
+        None => std::env::var_os("SHELL").unwrap_or_else(|| "sh".into()),
+    }
+}
+
 impl Shell {
     pub fn run(command: &str, on_event: impl Fn(Event) + 'static) -> std::io::Result<Rc<Self>> {
         let (ours, theirs) = UnixStream::pair()?;
-        let child = Command::new("fish")
+        let child = Command::new(program())
             .args(["-c", command])
             .current_dir(glib::home_dir())
             .env("TERM", "dumb")

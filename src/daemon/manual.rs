@@ -8,17 +8,18 @@ use std::fmt::Write;
 const PROMPT: &str = include_str!("../../assistant/system-prompt.txt");
 
 const HOW: &str = "\
-# How Quip works
+# How you work
 
-This is reference material for questions about Quip and for things the person wants done on the laptop. You can't run \
+This is reference material for questions about you and for things the person wants done on the laptop. You can't run \
 any of these commands. When one fits, answer with a short sentence that says what to type, for example: Type `/vol 40` to \
-set the volume. Only name commands listed here. Lines with @ are between you and Quip: never mention them. To change a \
+set the volume. Only name commands listed here. Lines with @ are internal: never mention them. To change a \
 setting, the person just asks you, as in \"use duckduckgo\".
 
 The Copilot key opens and closes the bar. The first character decides what happens:
 - no prefix: a question for you. You answer, open a page, start a browser search, or change a setting
 - `/` does something on the laptop
-- `:` controls Quip and the conversation
+- `:` controls you and the conversation
+- `help` and Enter, also after any prefix, shows a short guide. `:help` and a word finds a command, as in `:help sound`
 - `?words` searches the web right away. A name in front picks the engine: `?yt cats`
 - `=` calculates and converts while typing, Enter copies: `=15% of 240`, `=80 usd to pln`
 - `$` runs a shell command in the home folder and shows its output, for at most 30 seconds
@@ -29,6 +30,24 @@ Keys: Enter sends or runs. Tab completes. Up and Down pick from the list, or bri
 is empty. Shift+Enter makes a new line. Esc goes one step back: leaves a prefix, stops an answer, shrinks to the bar, \
 closes. Backspace at the start leaves a prefix and keeps the text. Ctrl+C copies the answer, Ctrl+L starts a new \
 conversation, Page Up and Page Down scroll. Clicking elsewhere closes the bar, unless `:pin` is on.
+";
+
+/// What `help` shows.
+pub const GUIDE: &str = "\
+I'm Quip. Type something and press Enter. The first character decides what happens:
+
+- nothing: ask me, open a page, or change my settings
+- `/` control the laptop, start an app: `/vol 40`
+- `?` search the web: `?yt cats`
+- `=` calculate and convert: `=80 usd to pln`
+- `$` run a shell command: `$ df -h`
+- `:` control me and the chat: `:web`, `:tr`, `:pin`
+
+**Keys:** Tab completes. Up and Down pick, or bring back earlier questions. Esc goes one step back.
+
+**My settings:** just ask, like \"make the bar wider\", or type `:config`.
+
+**Find a command:** type `:help` and a word, like `:help screen`. With only a space after it, you get all of them.
 ";
 
 pub fn system_prompt() -> String {
@@ -49,7 +68,7 @@ pub fn system_prompt() -> String {
     }
     let engines: Vec<String> = web::names().into_iter().map(|(k, n)| format!("?{k} ({n})")).collect();
     let _ = writeln!(out, "\nSearch engines: {}, ?url (opens an address)", engines.join(", "));
-    out += "\nSettings, for @set, with their present values:\n";
+    out += "\nYour settings, for @set, with their present values:\n";
     let now = |key: &str| match key {
         "search" => c.search.clone(),
         "model" => c.model.clone(),
@@ -67,7 +86,7 @@ pub fn system_prompt() -> String {
     out += "engines.NAME: an extra search engine, a web address with %s where the words go\n\
             The file is ~/.config/quip/config.toml, `:config` opens it. Own `/` commands can only be added there by the \
             person, under [commands], as a program and its arguments: notes = [\"code\", \"/home/me/notes\"]. Saving is enough.\n\
-            Colours follow the wallpaper and can't be set. Nothing else about Quip can be changed.\n";
+            Colours follow the wallpaper and can't be set. Nothing else about you can be changed.\n";
     out
 }
 
