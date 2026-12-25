@@ -246,3 +246,7 @@ Only one daemon can run at a time, so stop an installed one first with `quip qui
 **Adding a command:** add a row to `COMMANDS` in `commands.rs` and its action in `system.rs` (`/`) or `app/actions.rs` (`:`). Suggestions, help and the assistant's knowledge are generated from the table.
 
 **Security rules to keep:** never pass user input or assistant output to a shell (except `$`, which is typed by the user), validate every action the assistant requests, and set `allow_actions` to `false` for prompts that contain untrusted text.
+
+## License
+
+[MIT](LICENSE)

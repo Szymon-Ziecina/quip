@@ -5,6 +5,7 @@ edition = "2024"
 description = "A tiny AI bar for Hyprland"
 repository = "https://github.com/Szymon-Ziecina/quip"
 readme = "README.md"
+license = "MIT"
 publish = false
 
 [[bin]]
