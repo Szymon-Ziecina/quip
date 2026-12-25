@@ -1,4 +1,6 @@
-//! What the key runs. Kept apart from the daemon because loading GTK alone takes 35 ms, and this needs 1.
+//! Command-line client that controls the daemon.
+//!
+//! It is a separate binary so that a key press doesn't pay for loading GTK.
 mod ipc;
 
 const HELP: &str = "quip toggle | show | hide | quit    talk to the running bar

@@ -1,21 +1,21 @@
-//! Colours from Caelestia, which follow the wallpaper.
+//! Colour theme, read from the Caelestia shell's current scheme.
 use gtk4::gdk::RGBA;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub card: RGBA,
-    /// Inner boxes, and things under the mouse.
+    /// Background of inner elements such as code blocks.
     pub inner: RGBA,
     pub selected: RGBA,
     pub text: RGBA,
-    pub quiet: RGBA,
+    pub muted: RGBA,
     pub accent: RGBA,
     pub on_accent: RGBA,
     pub error: RGBA,
 }
 
-fn hex(s: &str) -> Option<RGBA> {
+fn parse_hex(s: &str) -> Option<RGBA> {
     let s = s.trim_start_matches('#');
     if s.len() != 6 || !s.is_ascii() {
         return None;
@@ -24,20 +24,20 @@ fn hex(s: &str) -> Option<RGBA> {
     Some(RGBA::new(part(0)?, part(2)?, part(4)?, 1.0))
 }
 
-fn mix(a: RGBA, b: RGBA, t: f32) -> RGBA {
+fn blend(a: RGBA, b: RGBA, t: f32) -> RGBA {
     let m = |x: f32, y: f32| x + (y - x) * t;
     RGBA::new(m(a.red(), b.red()), m(a.green(), b.green()), m(a.blue(), b.blue()), m(a.alpha(), b.alpha()))
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        let c = |s| hex(s).unwrap();
+        let c = |s| parse_hex(s).unwrap();
         Self {
             card: c("171a1f"),
             inner: c("1d2026"),
             selected: c("23262d"),
             text: c("e3e5f0"),
-            quiet: c("a8abb5"),
+            muted: c("a8abb5"),
             accent: c("b6c7ed"),
             on_accent: c("304060"),
             error: c("fa746f"),
@@ -49,10 +49,11 @@ impl Theme {
     pub fn path() -> PathBuf {
         std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
-            .unwrap_or_else(|| gtk4::glib::home_dir().join(".local/state")).join("caelestia/scheme.json")
+            .unwrap_or_else(|| gtk4::glib::home_dir().join(".local/state"))
+            .join("caelestia/scheme.json")
     }
 
-    /// None while the file is missing or half written.
+    /// Returns `None` if the file is missing or incomplete.
     pub fn load() -> Option<Self> {
         Self::parse(&std::fs::read_to_string(Self::path()).ok()?)
     }
@@ -60,30 +61,30 @@ impl Theme {
     fn parse(json: &str) -> Option<Self> {
         let v: serde_json::Value = serde_json::from_str(json).ok()?;
         let c = v.get("colours")?;
-        let get = |k: &str| hex(c.get(k)?.as_str()?);
+        let get = |k: &str| parse_hex(c.get(k)?.as_str()?);
         Some(Self {
             card: get("surfaceContainer")?,
             inner: get("surfaceContainerHigh")?,
             selected: get("surfaceContainerHighest")?,
             text: get("onSurface")?,
-            quiet: get("onSurfaceVariant")?,
+            muted: get("onSurfaceVariant")?,
             accent: get("primary")?,
             on_accent: get("onPrimary")?,
             error: get("error")?,
         })
     }
 
-    pub fn mix(a: &Self, b: &Self, t: f64) -> Self {
+    pub fn blend(a: &Self, b: &Self, t: f64) -> Self {
         let t = t.clamp(0.0, 1.0) as f32;
         Self {
-            card: mix(a.card, b.card, t),
-            inner: mix(a.inner, b.inner, t),
-            selected: mix(a.selected, b.selected, t),
-            text: mix(a.text, b.text, t),
-            quiet: mix(a.quiet, b.quiet, t),
-            accent: mix(a.accent, b.accent, t),
-            on_accent: mix(a.on_accent, b.on_accent, t),
-            error: mix(a.error, b.error, t),
+            card: blend(a.card, b.card, t),
+            inner: blend(a.inner, b.inner, t),
+            selected: blend(a.selected, b.selected, t),
+            text: blend(a.text, b.text, t),
+            muted: blend(a.muted, b.muted, t),
+            accent: blend(a.accent, b.accent, t),
+            on_accent: blend(a.on_accent, b.on_accent, t),
+            error: blend(a.error, b.error, t),
         }
     }
 }

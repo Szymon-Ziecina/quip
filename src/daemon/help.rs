@@ -1,23 +1,26 @@
-//! What the assistant knows about Quip itself. Made from the same tables Quip runs on, so it is never out of date.
+//! The built-in guide and the assistant's system prompt.
+//!
+//! Command and setting descriptions are generated from the same tables the application uses.
 use crate::commands::COMMANDS;
 use crate::config::{self, SETTINGS};
-use crate::prefix::Mode;
+use crate::mode::Mode;
 use crate::web;
 use std::fmt::Write;
 
-const PROMPT: &str = include_str!("../../assistant/system-prompt.txt");
+const BASE_PROMPT: &str = include_str!("../../assistant/system-prompt.txt");
 
-const HOW: &str = "\
+/// Describes the application to the assistant.
+const USAGE: &str = "\
 # How you work
 
-This is reference material for questions about you and for things the person wants done on the laptop. You can't run \
+This is reference material for questions about you and for things the user wants done on the computer. You can't run \
 any of these commands. When one fits, answer with a short sentence that says what to type, for example: Type `/vol 40` to \
 set the volume. Only name commands listed here. Lines with @ are internal: never mention them. To change a \
-setting, the person just asks you, as in \"use duckduckgo\".
+setting, the user just asks you, as in \"use duckduckgo\".
 
-The Copilot key opens and closes the bar. The first character decides what happens:
+A keyboard shortcut opens and closes the bar. The first character decides what happens:
 - no prefix: a question for you. You answer, open a page, start a browser search, or change a setting
-- `/` does something on the laptop
+- `/` does something on the computer
 - `:` controls you and the conversation
 - `help` and Enter, also after any prefix, shows a short guide. `:help` and a word finds a command, as in `:help sound`
 - `?words` searches the web right away. A name in front picks the engine: `?yt cats`
@@ -32,12 +35,12 @@ closes. Backspace at the start leaves a prefix and keeps the text. Ctrl+C copies
 conversation, Page Up and Page Down scroll. Clicking elsewhere closes the bar, unless `:pin` is on.
 ";
 
-/// What `help` shows.
+/// The guide shown by `help`.
 pub const GUIDE: &str = "\
 I'm Quip. Type something and press Enter. The first character decides what happens:
 
 - nothing: ask me, open a page, or change my settings
-- `/` control the laptop, start an app: `/vol 40`
+- `/` control the computer, start an app: `/vol 40`
 - `?` search the web: `?yt cats`
 - `=` calculate and convert: `=80 usd to pln`
 - `$` run a shell command: `$ df -h`
@@ -50,29 +53,34 @@ I'm Quip. Type something and press Enter. The first character decides what happe
 **Find a command:** type `:help` and a word, like `:help screen`. With only a space after it, you get all of them.
 ";
 
+/// Combines the base prompt with a description of all commands and current settings.
 pub fn system_prompt() -> String {
     let c = config::get();
-    let mut out = format!("{}\n\n{HOW}", PROMPT.trim());
-    for (mode, title) in [(Mode::Laptop, "Laptop commands"), (Mode::Quip, "Quip commands")] {
+    let mut out = format!("{}\n\n{USAGE}", BASE_PROMPT.trim());
+    for (mode, title) in [(Mode::System, "System commands"), (Mode::Control, "Quip commands")] {
         let _ = writeln!(out, "\n{title}:");
         for x in COMMANDS.iter().filter(|x| x.mode == mode) {
             let args = if x.args.is_empty() { String::new() } else { format!(" {}", x.args) };
-            let _ = writeln!(out, "{}{}{args}: {}", mode.sign(), x.name, x.help);
+            let _ = writeln!(out, "{}{}{args}: {}", mode.symbol(), x.name, x.help);
         }
-        if mode == Mode::Laptop {
+        if mode == Mode::System {
             out += "/ and the name of any installed app starts it. /reboot, /shutdown, /logout and /kill ask for a second Enter.\n";
-            for (name, _) in &c.commands {
-                let _ = writeln!(out, "/{name}: the person's own command");
+            for custom in &c.commands {
+                let help = if custom.help.is_empty() { "the user's own command" } else { &custom.help };
+                let options =
+                    if custom.options.is_empty() { String::new() } else { format!(" [{}]", custom.options.join("/")) };
+                let _ = writeln!(out, "/{}{options}: {help}", custom.name);
             }
         }
     }
-    let engines: Vec<String> = web::names().into_iter().map(|(k, n)| format!("?{k} ({n})")).collect();
+    let engines: Vec<String> = web::engines().into_iter().map(|(k, n)| format!("?{k} ({n})")).collect();
     let _ = writeln!(out, "\nSearch engines: {}, ?url (opens an address)", engines.join(", "));
     out += "\nYour settings, for @set, with their present values:\n";
     let now = |key: &str| match key {
         "search" => c.search.clone(),
         "model" => c.model.clone(),
         "deep_model" => c.deep_model.clone(),
+        "language" => c.language.clone(),
         "keep_chat" => c.keep_chat.to_string(),
         "width" => c.width.to_string(),
         "margin" => c.margin.to_string(),
@@ -84,8 +92,8 @@ pub fn system_prompt() -> String {
         let _ = writeln!(out, "{key} = {}: {what}. Accepts {accepts}", now(key));
     }
     out += "engines.NAME: an extra search engine, a web address with %s where the words go\n\
-            The file is ~/.config/quip/config.toml, `:config` opens it. Own `/` commands can only be added there by the \
-            person, under [commands], as a program and its arguments: notes = [\"code\", \"/home/me/notes\"]. Saving is enough.\n\
+            The file is ~/.config/quip/config.toml, `:config` opens it. Custom `/` commands can only be added there by the \
+            user, under [commands], as a program and its arguments: notes = [\"code\", \"/home/me/notes\"]. Saving is enough.\n\
             Colours follow the wallpaper and can't be set. Nothing else about you can be changed.\n";
     out
 }
@@ -96,7 +104,7 @@ mod tests {
     fn covers_everything() {
         let p = super::system_prompt();
         for c in super::COMMANDS {
-            assert!(p.contains(&format!("{}{}", c.mode.sign(), c.name)), "{}", c.name);
+            assert!(p.contains(&format!("{}{}", c.mode.symbol(), c.name)), "{}", c.name);
         }
         for (key, ..) in super::SETTINGS {
             assert!(p.contains(&format!("\n{key} = ")) && !p.contains(&format!("\n{key} = :")), "{key}");

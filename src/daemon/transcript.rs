@@ -1,4 +1,4 @@
-//! What stands above the input: questions, answers and their footers.
+//! The conversation above the input: questions, answers and footers.
 use crate::markdown::{self, Block, Run};
 use crate::theme::Theme;
 use crate::web;
@@ -8,8 +8,8 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::time::Duration;
 
-/// How long a new piece of an answer takes to fade in.
-const FADE: i64 = 120_000;
+/// Fade-in time of new text, in microseconds.
+const FADE_MICROS: i64 = 120_000;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub struct Transcript {
@@ -25,30 +25,30 @@ struct Entry {
     spinner: gtk4::Label,
     footer: gtk4::Label,
     source: String,
-    /// Output of a program: shown as it is.
-    plain: bool,
-    /// Where each piece that is still fading begins, and when it came.
-    fresh: Vec<(usize, i64)>,
+    /// Command output, displayed without Markdown formatting.
+    raw: bool,
+    /// Start offset and arrival time of each chunk that is still fading in.
+    fading: Vec<(usize, i64)>,
     streaming: bool,
-    shown: Vec<Shown>,
+    blocks: Vec<RenderedBlock>,
 }
 
-/// A block on screen.
-struct Shown {
+/// A rendered Markdown block.
+struct RenderedBlock {
     widget: gtk4::Widget,
     label: gtk4::Label,
-    kind: Kind,
+    kind: BlockKind,
     markup: String,
 }
 
 #[derive(Clone, PartialEq)]
-enum Kind {
+enum BlockKind {
     Text,
     Item(String, usize),
     Code,
 }
 
-fn hex(c: gdk::RGBA) -> String {
+fn to_hex(c: gdk::RGBA) -> String {
     let b = |v: f32| (v * 255.0).round() as u8;
     format!("#{:02x}{:02x}{:02x}", b(c.red()), b(c.green()), b(c.blue()))
 }
@@ -66,7 +66,7 @@ fn label(class: &str) -> gtk4::Label {
 
 fn selectable(l: &gtk4::Label) {
     l.set_selectable(true);
-    // Typing always belongs to the input, whatever was clicked last.
+    // Keep the keyboard focus in the input.
     l.set_focusable(false);
     l.connect_activate_link(|_, url| {
         web::open(url);
@@ -76,16 +76,16 @@ fn selectable(l: &gtk4::Label) {
 
 impl Entry {
     fn opacity(&self, at: usize, now: i64) -> f64 {
-        let came = self.fresh.iter().rev().find(|(start, _)| *start <= at).map(|(_, t)| *t);
-        came.map_or(1.0, |t| ((now - t) as f64 / FADE as f64).clamp(0.0, 1.0))
+        let came = self.fading.iter().rev().find(|(start, _)| *start <= at).map(|(_, t)| *t);
+        came.map_or(1.0, |t| ((now - t) as f64 / FADE_MICROS as f64).clamp(0.0, 1.0))
     }
 
-    /// `runs` as Pango markup, cut wherever a fading piece begins.
+    /// Converts `runs` to Pango markup, split where chunks with different opacity begin.
     fn markup(&self, runs: &[Run], theme: &Theme, now: i64) -> String {
         let mut out = String::new();
         for run in runs {
             let mut cuts: Vec<usize> = vec![run.range.start];
-            cuts.extend(self.fresh.iter().map(|(s, _)| *s).filter(|s| run.range.contains(s) && *s != run.range.start));
+            cuts.extend(self.fading.iter().map(|(s, _)| *s).filter(|s| run.range.contains(s) && *s != run.range.start));
             cuts.push(run.range.end);
             for pair in cuts.windows(2) {
                 let Range { start, end } = pair[0]..pair[1];
@@ -98,11 +98,11 @@ impl Entry {
                     span += " style='italic'";
                 }
                 if run.code {
-                    span += &format!(" background='{}'", hex(theme.selected));
+                    span += &format!(" background='{}'", to_hex(theme.selected));
                 }
                 let alpha = self.opacity(start, now);
                 if alpha < 1.0 {
-                    let percent = ((alpha * 100.0) as i32).max(1); // Pango takes 0 for "not set"
+                    let percent = ((alpha * 100.0) as i32).max(1); // Pango treats 0 as unset
                     span += &format!(" alpha='{percent}%'");
                 }
                 let piece = if span.is_empty() { text.to_string() } else { format!("<span{span}>{text}</span>") };
@@ -116,81 +116,95 @@ impl Entry {
     }
 
     fn update(&mut self, theme: &Theme, now: i64) {
-        self.fresh.retain(|(_, t)| now - t < FADE);
+        self.fading.retain(|(_, t)| now - t < FADE_MICROS);
         let blocks = match self.source.trim_end().len() {
-            0 if self.plain => vec![],
-            n if self.plain => vec![Block::Code(0..n)],
+            0 if self.raw => vec![],
+            n if self.raw => vec![Block::Code(0..n)],
             _ => markdown::blocks(&self.source),
         };
         for (i, block) in blocks.iter().enumerate() {
             let (kind, runs) = match block {
-                Block::Text(r) => (Kind::Text, markdown::inline(&self.source, r.clone(), self.streaming)),
+                Block::Text(r) => (BlockKind::Text, markdown::inline(&self.source, r.clone(), self.streaming)),
                 Block::Item(m, d, r) => {
-                    (Kind::Item(m.clone(), *d), markdown::inline(&self.source, r.clone(), self.streaming))
+                    (BlockKind::Item(m.clone(), *d), markdown::inline(&self.source, r.clone(), self.streaming))
                 }
-                Block::Code(r) => (Kind::Code, vec![Run { range: r.clone(), ..Run::default() }]),
+                Block::Code(r) => (BlockKind::Code, vec![Run { range: r.clone(), ..Run::default() }]),
             };
-            if self.shown.get(i).is_some_and(|s| s.kind != kind) {
-                self.cut(i);
+            if self.blocks.get(i).is_some_and(|s| s.kind != kind) {
+                self.truncate_blocks(i);
             }
-            if i == self.shown.len() {
-                let after_item = matches!(self.shown.last().map(|s| &s.kind), Some(Kind::Item(..)));
-                let new = Shown::new(kind.clone());
-                // List items stand close together, everything else gets a gap.
-                let gap = if i == 0 { 0 } else if after_item && matches!(kind, Kind::Item(..)) { 3 } else { 9 };
+            if i == self.blocks.len() {
+                let after_item = matches!(self.blocks.last().map(|s| &s.kind), Some(BlockKind::Item(..)));
+                let new = RenderedBlock::new(kind.clone());
+                // List items are spaced more tightly than other blocks.
+                let gap = if i == 0 {
+                    0
+                } else if after_item && matches!(kind, BlockKind::Item(..)) {
+                    3
+                } else {
+                    9
+                };
                 new.widget.set_margin_top(gap);
                 self.body.append(&new.widget);
-                self.shown.push(new);
+                self.blocks.push(new);
             }
             let markup = self.markup(&runs, theme, now);
-            let shown = &mut self.shown[i];
+            let shown = &mut self.blocks[i];
             if shown.markup != markup {
                 shown.label.set_markup(&markup);
                 shown.markup = markup;
             }
         }
-        self.cut(blocks.len());
-        self.spinner.set_visible(self.streaming && self.shown.is_empty());
+        self.truncate_blocks(blocks.len());
+        self.spinner.set_visible(self.streaming && self.blocks.is_empty());
     }
 
-    fn cut(&mut self, from: usize) {
-        for gone in self.shown.drain(from.min(self.shown.len())..) {
+    fn truncate_blocks(&mut self, from: usize) {
+        for gone in self.blocks.drain(from.min(self.blocks.len())..) {
             self.body.remove(&gone.widget);
         }
     }
 }
 
-impl Shown {
-    fn new(kind: Kind) -> Self {
+impl RenderedBlock {
+    fn new(kind: BlockKind) -> Self {
         let text = label("answer");
         selectable(&text);
         text.set_hexpand(true);
         let widget = match &kind {
-            Kind::Text => text.clone().upcast(),
-            Kind::Item(mark, depth) => {
+            BlockKind::Text => text.clone().upcast(),
+            BlockKind::Item(mark, depth) => {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 row.set_margin_start(*depth as i32 * 16);
-                let sign = label("mark");
-                sign.set_label(mark);
-                sign.set_valign(gtk4::Align::Start);
-                row.append(&sign);
+                let symbol = label("mark");
+                symbol.set_label(mark);
+                symbol.set_valign(gtk4::Align::Start);
+                row.append(&symbol);
                 row.append(&text);
                 row.upcast()
             }
-            Kind::Code => {
+            BlockKind::Code => {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 row.add_css_class("code");
                 let copy = gtk4::Button::builder().label("content_copy").focusable(false).build();
                 copy.set_valign(gtk4::Align::Start);
                 copy.set_tooltip_text(Some("Copy"));
-                copy.connect_clicked(glib::clone!(#[weak] text, move |b| {
-                    b.clipboard().set_text(&text.text());
-                    b.set_label("check");
-                    glib::timeout_add_local_once(
-                        Duration::from_millis(1600),
-                        glib::clone!(#[weak] b, move || b.set_label("content_copy")),
-                    );
-                }));
+                copy.connect_clicked(glib::clone!(
+                    #[weak]
+                    text,
+                    move |b| {
+                        b.clipboard().set_text(&text.text());
+                        b.set_label("check");
+                        glib::timeout_add_local_once(
+                            Duration::from_millis(1600),
+                            glib::clone!(
+                                #[weak]
+                                b,
+                                move || b.set_label("content_copy")
+                            ),
+                        );
+                    }
+                ));
                 row.append(&text);
                 row.append(&copy);
                 row.upcast()
@@ -225,18 +239,18 @@ impl Transcript {
         }
     }
 
-    /// `sign` is the prompt the question was asked with.
-    pub fn begin(&self, sign: &str, question: &str, plain: bool) {
+    /// Starts a new entry. `symbol` is the prompt symbol of the mode it was entered in.
+    pub fn begin(&self, symbol: &str, question: &str, raw: bool) {
         let mut entries = self.entries.borrow_mut();
         let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         if !entries.is_empty() {
             frame.set_margin_top(14);
         }
         let asked = label("question");
-        // Pasted pages of text would push the answer off the card.
+        // Truncate long questions, which would push the answer out of view.
         let short: String = question.chars().take(300).collect();
         let dots = if short.len() < question.len() { "…" } else { "" };
-        asked.set_label(&format!("{sign} {short}{dots}"));
+        asked.set_label(&format!("{symbol} {short}{dots}"));
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         let spinner = label("spinner");
         spinner.set_label(SPINNER[0]);
@@ -249,7 +263,15 @@ impl Transcript {
         body.set_visible(false);
         self.root.append(&frame);
         entries.push(Entry {
-            frame, body, spinner, footer, source: String::new(), plain, fresh: Vec::new(), streaming: true, shown: Vec::new(),
+            frame,
+            body,
+            spinner,
+            footer,
+            source: String::new(),
+            raw,
+            fading: Vec::new(),
+            streaming: true,
+            blocks: Vec::new(),
         });
         drop(entries);
         self.start_spinner();
@@ -257,15 +279,15 @@ impl Transcript {
 
     pub fn push(&self, text: &str) {
         self.stop_spinner();
-        self.last(|e, theme| {
-            // Spaces before the first word would only push it down.
+        self.with_last(|e, theme| {
+            // Skip leading whitespace.
             let text = if e.source.is_empty() { text.trim_start() } else { text };
             if text.is_empty() {
                 return;
             }
             let now = glib::monotonic_time();
-            if !e.plain {
-                e.fresh.push((e.source.len(), now));
+            if !e.raw {
+                e.fading.push((e.source.len(), now));
             }
             e.source.push_str(text);
             e.body.set_visible(true);
@@ -273,11 +295,11 @@ impl Transcript {
         });
     }
 
-    /// Take the answer so far back and wait again.
+    /// Discards the partial answer and shows the spinner again.
     pub fn restart(&self) {
-        self.last(|e, theme| {
+        self.with_last(|e, theme| {
             e.source.clear();
-            e.fresh.clear();
+            e.fading.clear();
             e.update(theme, glib::monotonic_time());
             e.body.set_visible(false);
         });
@@ -286,7 +308,7 @@ impl Transcript {
 
     pub fn finish(&self, footer: &str) {
         self.stop_spinner();
-        self.last(|e, theme| {
+        self.with_last(|e, theme| {
             e.streaming = false;
             e.update(theme, glib::monotonic_time());
             e.footer.set_label(footer);
@@ -295,27 +317,27 @@ impl Transcript {
     }
 
     pub fn fail(&self, why: &str) {
-        self.last(|e, _| {
+        self.with_last(|e, _| {
             e.footer.set_xalign(0.0);
             e.footer.add_css_class("error");
         });
         self.finish(why);
     }
 
-    fn last(&self, f: impl FnOnce(&mut Entry, &Theme)) {
+    fn with_last(&self, f: impl FnOnce(&mut Entry, &Theme)) {
         if let Some(e) = self.entries.borrow_mut().last_mut() {
             f(e, &self.theme.get());
         }
     }
 
     pub fn is_fading(&self) -> bool {
-        self.entries.borrow().last().is_some_and(|e| !e.fresh.is_empty())
+        self.entries.borrow().last().is_some_and(|e| !e.fading.is_empty())
     }
 
-    /// Next frame of the fade.
+    /// Updates the fade-in for the current frame.
     pub fn fade(&self, now: i64) {
         if self.is_fading() {
-            self.last(|e, theme| e.update(theme, now));
+            self.with_last(|e, theme| e.update(theme, now));
         }
     }
 
@@ -323,18 +345,20 @@ impl Transcript {
         self.entries.borrow().iter().rev().find(|e| !e.source.is_empty()).map(|e| e.source.clone())
     }
 
-    /// The code blocks of the last answer.
+    /// All code blocks of the last answer.
     pub fn last_code(&self) -> Option<String> {
         let source = self.last_answer()?;
         let blocks = markdown::blocks(&source);
-        let code: Vec<&str> =
-            blocks.iter().filter_map(|b| if let Block::Code(r) = b { Some(&source[r.clone()]) } else { None }).collect();
+        let code: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| if let Block::Code(r) = b { Some(&source[r.clone()]) } else { None })
+            .collect();
         (!code.is_empty()).then(|| code.join("\n\n"))
     }
 
-    /// Text marked with the mouse.
+    /// The text selected with the mouse.
     pub fn selection(&self) -> Option<String> {
-        self.entries.borrow().iter().flat_map(|e| &e.shown).find_map(|s| {
+        self.entries.borrow().iter().flat_map(|e| &e.blocks).find_map(|s| {
             let (a, b) = s.label.selection_bounds()?;
             Some(s.label.text().chars().skip(a as usize).take((b - a) as usize).collect())
         })

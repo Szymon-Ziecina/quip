@@ -1,7 +1,7 @@
-//! `=`: the qalc calculator.
-use crate::laptop;
+//! Calculator (`=`), based on `qalc`.
+use crate::system;
 
-/// qalc reads "15% of 240" as a remainder.
+/// Rewrites "15% of 240", which `qalc` would interpret as a remainder.
 fn rewrite(text: &str) -> String {
     if let Some((percent, of)) = text.split_once("% of ")
         && percent.trim().parse::<f64>().or_else(|_| percent.trim().replace(',', ".").parse()).is_ok()
@@ -11,9 +11,9 @@ fn rewrite(text: &str) -> String {
     text.trim().into()
 }
 
-pub async fn work_out(text: &str) -> Option<String> {
+pub async fn evaluate(text: &str) -> Option<String> {
     let args = ["qalc", "-t", "-m", "1500", "--", &rewrite(text)].map(String::from);
-    let out = laptop::run(&args).await.ok()?;
+    let out = system::run(&args).await.ok()?;
     let last = out.lines().last()?.trim().replace('−', "-");
     (!last.is_empty() && !last.starts_with("error") && !last.starts_with("warning")).then_some(last)
 }

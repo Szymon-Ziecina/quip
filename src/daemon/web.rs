@@ -1,9 +1,9 @@
-//! Search engines, addresses, and the `@` replies that stand for them.
+//! Search engines, URLs and the assistant's browser actions.
 use crate::config;
 use gtk4::gio;
 use std::ffi::OsStr;
 
-/// Names people type after `?` and names the assistant uses, what to call it on screen, and the address.
+/// Built-in search engines: accepted names, display name and URL template.
 const ENGINES: &[(&[&str], &str, &str)] = &[
     (&["g", "web"], "google", "https://www.google.com/search?q=%s"),
     (&["ddg"], "duckduckgo", "https://duckduckgo.com/?q=%s"),
@@ -22,8 +22,8 @@ const ENGINES: &[(&[&str], &str, &str)] = &[
     (&["shopping"], "shopping", "https://www.google.com/search?udm=28&q=%s"),
 ];
 
-/// What to type after `?`, and what it searches.
-pub fn names() -> Vec<(String, String)> {
+/// Short and display names of all available search engines.
+pub fn engines() -> Vec<(String, String)> {
     let built_in = ENGINES.iter().filter(|(k, ..)| k[0] != "shopping").map(|(keys, name, _)| {
         (keys[0].to_string(), if keys[0] == "wikipl" { "wikipedia, Polish".into() } else { name.to_string() })
     });
@@ -34,20 +34,23 @@ pub fn is_engine(name: &str) -> bool {
     ENGINES.iter().any(|(keys, ..)| keys.contains(&name))
 }
 
-/// Its name on screen.
+/// Display name of the default search engine.
 pub fn default_engine() -> String {
     let c = config::get();
-    ENGINES.iter().find(|(keys, ..)| keys.contains(&c.search.as_str())).map_or(c.search.clone(), |(_, name, _)| name.to_string())
+    ENGINES
+        .iter()
+        .find(|(keys, ..)| keys.contains(&c.search.as_str()))
+        .map_or(c.search.clone(), |(_, name, _)| name.to_string())
 }
 
 #[derive(Debug, PartialEq)]
-pub struct Visit {
+pub struct Link {
     pub url: String,
-    /// `youtube · changing brake pads`
+    /// Shown to the user, for example `youtube · brake pads`.
     pub label: String,
 }
 
-fn encode(words: &str) -> String {
+fn percent_encode(words: &str) -> String {
     let mut out = String::new();
     for b in words.bytes() {
         match b {
@@ -58,15 +61,16 @@ fn encode(words: &str) -> String {
     out
 }
 
-fn search(engine: &str, words: &str) -> Option<Visit> {
+fn search(engine: &str, words: &str) -> Option<Link> {
     let config = config::get();
     let own = config.engines.iter().find(|(n, _)| n == engine).map(|(n, u)| (n.as_str(), u.as_str()));
     let (name, url) = own.or_else(|| ENGINES.iter().find(|(k, ..)| k.contains(&engine)).map(|(_, n, u)| (*n, *u)))?;
     let words = words.trim();
-    (!words.is_empty()).then(|| Visit { url: url.replace("%s", &encode(words)), label: format!("{name} · {words}") })
+    (!words.is_empty())
+        .then(|| Link { url: url.replace("%s", &percent_encode(words)), label: format!("{name} · {words}") })
 }
 
-/// Only plain web addresses. No other schemes, no spaces, no `user@host` tricks.
+/// Accepts only http(s) URLs without credentials, whitespace or characters that are unsafe to pass on.
 pub fn is_web_address(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else { return false };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -76,41 +80,41 @@ pub fn is_web_address(url: &str) -> bool {
         && !url.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"' | '<' | '>'))
 }
 
-fn visit(url: &str) -> Option<Visit> {
+fn link_to(url: &str) -> Option<Link> {
     let url = url.trim();
     is_web_address(url).then(|| {
         let label = url.split_once("://").map_or(url, |(_, r)| r).trim_start_matches("www.").trim_end_matches('/');
-        Visit { url: url.into(), label: label.into() }
+        Link { url: url.into(), label: label.into() }
     })
 }
 
-/// A reply line such as `@open https://...` or `@search youtube | words`. None: it is just text.
-pub fn from_reply(line: &str) -> Option<Visit> {
+/// Parses an action such as `@open https://...` or `@search youtube | words`. Returns `None` for ordinary text.
+pub fn from_reply(line: &str) -> Option<Link> {
     let line = line.trim();
     if let Some(url) = line.strip_prefix("@open ") {
-        return visit(url);
+        return link_to(url);
     }
     let (engine, words) = line.strip_prefix("@search ")?.split_once('|')?;
     let engine = engine.trim().to_lowercase();
-    // "web" means whatever the person prefers.
+    // "web" stands for the default search engine.
     let engine = if engine == "web" { config::get().search.clone() } else { engine };
     search(&engine, words).or_else(|| search("web", words))
 }
 
-/// The same question on claude.ai.
-pub fn claude(question: &str) -> Visit {
+/// Continues a question on claude.ai.
+pub fn claude_chat(question: &str) -> Link {
     let short: String = question.chars().take(1500).collect();
-    Visit { url: format!("https://claude.ai/new?q={}", encode(&short)), label: "claude.ai".into() }
+    Link { url: format!("https://claude.ai/new?q={}", percent_encode(&short)), label: "claude.ai".into() }
 }
 
-/// What was typed after `?`.
-pub fn from_typed(text: &str) -> Option<Visit> {
+/// Parses the input of the search mode.
+pub fn from_query(text: &str) -> Option<Link> {
     let text = text.trim();
     if let Some((first, rest)) = text.split_once(char::is_whitespace) {
         let first = first.to_lowercase();
         if first == "url" {
             let rest = rest.trim();
-            return visit(rest).or_else(|| visit(&format!("https://{rest}")));
+            return link_to(rest).or_else(|| link_to(&format!("https://{rest}")));
         }
         if let Some(v) = search(&first, rest) {
             return Some(v);
@@ -119,6 +123,7 @@ pub fn from_typed(text: &str) -> Option<Visit> {
     search(&config::get().search, text).or_else(|| search("web", text))
 }
 
+/// Opens a URL in the default browser. Returns `false` if that isn't possible.
 pub fn open(url: &str) -> bool {
     is_web_address(url)
         && gio::Subprocess::newv(
@@ -135,11 +140,16 @@ mod tests {
     #[test]
     fn replies() {
         let v = from_reply("@search youtube | klocki hamulcowe & żółć\n").unwrap();
-        assert_eq!(v.url, "https://www.youtube.com/results?search_query=klocki%20hamulcowe%20%26%20%C5%BC%C3%B3%C5%82%C4%87");
+        assert_eq!(
+            v.url,
+            "https://www.youtube.com/results?search_query=klocki%20hamulcowe%20%26%20%C5%BC%C3%B3%C5%82%C4%87"
+        );
         assert_eq!(v.label, "youtube · klocki hamulcowe & żółć");
         assert_eq!(from_reply("@open https://www.youtube.com/").unwrap().label, "youtube.com");
         assert!(from_reply("@search nonsense | cats").unwrap().url.starts_with("https://www.google.com/"));
-        for text in ["@open file:///etc/passwd", "@open javascript:alert(1)", "@search youtube |", "@home is nice", "hello"] {
+        for text in
+            ["@open file:///etc/passwd", "@open javascript:alert(1)", "@search youtube |", "@home is nice", "hello"]
+        {
             assert!(from_reply(text).is_none(), "{text}");
         }
     }
@@ -149,17 +159,25 @@ mod tests {
         for ok in ["https://a.pl", "http://localhost:8080/x?y=1#z", "HTTPS://A.PL"] {
             assert!(is_web_address(ok), "{ok}");
         }
-        for bad in ["ftp://a.pl", "https://", "https:///x", "https://google.com@evil.com", "https://a.pl/ b", "a.pl", "https://-x"] {
+        for bad in [
+            "ftp://a.pl",
+            "https://",
+            "https:///x",
+            "https://google.com@evil.com",
+            "https://a.pl/ b",
+            "a.pl",
+            "https://-x",
+        ] {
             assert!(!is_web_address(bad), "{bad}");
         }
     }
 
     #[test]
     fn typed() {
-        assert_eq!(from_typed("yt miata exhaust").unwrap().label, "youtube · miata exhaust");
-        assert_eq!(from_typed("miata exhaust").unwrap().label, "google · miata exhaust");
-        assert_eq!(from_typed("yt").unwrap().label, "google · yt");
-        assert_eq!(from_typed("url example.com").unwrap().url, "https://example.com");
-        assert!(from_typed("  ").is_none());
+        assert_eq!(from_query("yt miata exhaust").unwrap().label, "youtube · miata exhaust");
+        assert_eq!(from_query("miata exhaust").unwrap().label, "google · miata exhaust");
+        assert_eq!(from_query("yt").unwrap().label, "google · yt");
+        assert_eq!(from_query("url example.com").unwrap().url, "https://example.com");
+        assert!(from_query("  ").is_none());
     }
 }

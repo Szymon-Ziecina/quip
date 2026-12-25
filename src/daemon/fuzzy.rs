@@ -1,13 +1,13 @@
-//! How well something typed fits a name. Smaller is better, None is not at all.
+//! Fuzzy matching of user input against names.
 
-/// Edits (add, drop, change, swap two neighbours) between two words.
+/// Damerau-Levenshtein distance between two words.
 fn distance(a: &[char], b: &[char]) -> usize {
     let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
     for (i, row) in d.iter_mut().enumerate() {
         row[0] = i;
     }
-    for j in 0..=b.len() {
-        d[0][j] = j;
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
     }
     for i in 1..=a.len() {
         for j in 1..=b.len() {
@@ -21,13 +21,14 @@ fn distance(a: &[char], b: &[char]) -> usize {
     d[a.len()][b.len()]
 }
 
-/// The whole name, or its beginning as long as what was typed.
-fn typo(q: &[char], n: &[char]) -> usize {
+/// The smaller distance to either the whole name or its prefix of the same length.
+fn typo_distance(q: &[char], n: &[char]) -> usize {
     let part = distance(q, &n[..n.len().min(q.len())]);
     distance(q, n).min(part)
 }
 
-pub fn fit(query: &str, name: &str) -> Option<usize> {
+/// Scores how well `query` matches `name`. Lower is better, `None` means no match.
+pub fn match_score(query: &str, name: &str) -> Option<usize> {
     let (query, name) = (query.trim().to_lowercase(), name.to_lowercase());
     if query.is_empty() {
         return Some(20);
@@ -50,11 +51,11 @@ pub fn fit(query: &str, name: &str) -> Option<usize> {
         3..=4 => 1,
         _ => 2,
     };
-    let wrong = typo(&q, &n);
+    let wrong = typo_distance(&q, &n);
     if wrong <= allowed {
         return Some(40 + wrong * 5);
     }
-    // The letters in order, starting with the first: "brt" for brightness.
+    // Subsequence match, such as "brt" for "brightness".
     let mut rest = n.iter();
     if q.len() > 1 && n.first() == q.first() && q.iter().all(|c| rest.any(|m| m == c)) {
         return Some(55 + n.len().min(30));
@@ -62,7 +63,7 @@ pub fn fit(query: &str, name: &str) -> Option<usize> {
     None
 }
 
-/// For "no such command": whatever is nearest, however far.
+/// The closest name, regardless of the distance.
 pub fn nearest<'a>(query: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let q: Vec<char> = query.to_lowercase().chars().collect();
     names.min_by_key(|n| distance(&q, &n.chars().collect::<Vec<_>>()))
@@ -74,7 +75,7 @@ mod tests {
 
     #[test]
     fn order_of_fits() {
-        let f = |q, n| fit(q, n).unwrap_or(999);
+        let f = |q, n| match_score(q, n).unwrap_or(999);
         assert!(f("vol", "vol") < f("vo", "vol"));
         assert!(f("br", "brightness") < f("bight", "brightness"));
         assert!(f("code", "Visual Studio Code") < 20);
@@ -82,11 +83,17 @@ mod tests {
 
     #[test]
     fn forgives_typos() {
-        for (q, n) in [("brigthness", "brightness"), ("brihgt", "brightness"), ("shutdwon", "shutdown"), ("lcok", "lock"), ("firefix", "Firefox")] {
-            assert!(fit(q, n).is_some(), "{q}");
+        for (q, n) in [
+            ("brigthness", "brightness"),
+            ("brihgt", "brightness"),
+            ("shutdwon", "shutdown"),
+            ("lcok", "lock"),
+            ("firefix", "Firefox"),
+        ] {
+            assert!(match_score(q, n).is_some(), "{q}");
         }
         for (q, n) in [("xy", "vol"), ("cat", "lock"), ("banana", "battery")] {
-            assert!(fit(q, n).is_none(), "{q}");
+            assert!(match_score(q, n).is_none(), "{q}");
         }
     }
 

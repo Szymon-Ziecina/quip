@@ -1,9 +1,9 @@
-//! Earlier questions, newest last. Only on this laptop, readable only by its owner.
+//! Persistent question history, newest last. The file is readable only by its owner.
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
-const MOST: usize = 200;
+const MAX_ENTRIES: usize = 200;
 
 fn path() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
@@ -19,8 +19,8 @@ pub fn load() -> Vec<String> {
 pub fn add(all: &mut Vec<String>, line: String) {
     all.retain(|l| *l != line);
     all.push(line);
-    if all.len() > MOST {
-        all.drain(..all.len() - MOST);
+    if all.len() > MAX_ENTRIES {
+        all.drain(..all.len() - MAX_ENTRIES);
     }
 }
 

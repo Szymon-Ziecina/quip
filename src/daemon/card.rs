@@ -1,10 +1,11 @@
-//! The card: one widget that draws the shape, the prompt and the cursor itself, and runs every animation.
+//! The main widget. It draws the background, prompt, cursor and suggestion list, and runs all animations.
 //!
-//! The surface around it never changes size. Only the card inside it grows, moves and fades.
-use crate::anim::{self, Anim};
+//! The layer surface keeps a constant size, because resizing it while animating causes stutter. Only the card inside
+//! it changes.
+use crate::animation::{self, AnimatedValue};
 use crate::commands::Row;
 use crate::config;
-use crate::prefix::Mode;
+use crate::mode::Mode;
 use crate::theme::Theme;
 use crate::transcript::Transcript;
 use gtk4::prelude::*;
@@ -15,7 +16,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 fn width() -> i32 {
     config::get().width
 }
-pub const BAR: i32 = 52;
+pub const BAR_HEIGHT: i32 = 52;
 /// Distance to the right and bottom screen edges.
 fn margin() -> i32 {
     config::get().margin
@@ -23,30 +24,30 @@ fn margin() -> i32 {
 fn font_size() -> f64 {
     config::get().font_size as f64
 }
-/// For hints and footers.
+/// Font size of hints and footers.
 fn small_size() -> f64 {
     font_size() - 2.0
 }
-/// Room around the card for the spring's overshoot.
-const SPARE: i32 = 14;
+/// Space around the card for animations that overshoot.
+const OVERSHOOT_PADDING: i32 = 14;
 const RADIUS: f32 = 26.0;
-const RISE: f64 = 24.0;
-const SHRINK: f64 = 0.04;
-/// Left edge of the prompt, and of the text after it.
-const SIGN_X: i32 = 20;
+const SLIDE_DISTANCE: f64 = 24.0;
+const SCALE_REDUCTION: f64 = 0.04;
+/// Left edges of the prompt and the text.
+const PROMPT_X: i32 = 20;
 const TEXT_X: i32 = 40;
-/// The command list.
-const ROW: f64 = 34.0;
-const ROWS: usize = 8;
+/// Suggestion list layout.
+const ROW_HEIGHT: f64 = 34.0;
+const MAX_VISIBLE_ROWS: usize = 8;
 const LIST_TOP: f64 = 10.0;
 const FONT: &str = "JetBrainsMono Nerd Font";
-/// Six lines, then the input scrolls.
-const INPUT_MAX: &str = "0\n0\n0\n0\n0\n0";
-/// The rows of the list coming in, timed evenly.
-const PARADE: anim::Curve = anim::LIST;
-const BLINK_HOLD: u64 = 560;
-/// Stop blinking (and drawing) when nobody has typed for a while.
-const BLINKS: u32 = 16;
+/// Used to measure the maximum input height of six lines. Longer input scrolls.
+const MAX_INPUT_LINES: &str = "0\n0\n0\n0\n0\n0";
+/// Overall timing of the staggered row entrance.
+const ROW_ENTRANCE: animation::Curve = animation::LIST;
+const BLINK_INTERVAL_MS: u64 = 560;
+/// The cursor stops blinking after this many changes, to avoid drawing while idle.
+const MAX_BLINKS: u32 = 16;
 
 mod imp {
     use super::*;
@@ -55,54 +56,54 @@ mod imp {
         pub scroll: gtk4::ScrolledWindow,
         pub text: gtk4::TextView,
         pub transcript: Transcript,
-        pub view: gtk4::ScrolledWindow,
-        /// Height of the part above the input.
-        content: Cell<Anim>,
-        /// The last height that wasn't zero, for the way down.
-        full: Cell<f64>,
-        scroll_to: Cell<Anim>,
-        /// Keep the newest line in sight, until the person scrolls up.
-        pub follow: Cell<bool>,
+        pub transcript_view: gtk4::ScrolledWindow,
+        /// Height of the area above the input.
+        content_height: Cell<AnimatedValue>,
+        /// The last non-zero height, used while collapsing.
+        expanded_height: Cell<f64>,
+        scroll_position: Cell<AnimatedValue>,
+        /// Whether to keep the newest line visible. Disabled when the user scrolls up.
+        pub follow_output: Cell<bool>,
         pub collapsed: Cell<bool>,
-        flash: Cell<Anim>,
-        /// The list above the input. Row 0 is the best match and stands right above it.
+        flash_opacity: Cell<AnimatedValue>,
+        /// Suggestions. Row 0 is the best match, displayed directly above the input.
         pub rows: RefCell<Vec<Row>>,
-        pub listing: Cell<bool>,
-        pub picked: Cell<usize>,
-        /// 0 = conversation, 1 = list.
-        mix: Cell<Anim>,
-        highlight: Cell<Anim>,
-        list_scroll: Cell<Anim>,
-        /// Runs once when the list opens, for the rows coming in one after another.
-        arrive: Cell<Anim>,
-        ghost: RefCell<String>,
-        note: RefCell<Option<String>>,
-        note_timer: RefCell<Option<glib::SourceId>>,
+        pub list_open: Cell<bool>,
+        pub selected: Cell<usize>,
+        /// 0 shows the transcript, 1 the list.
+        list_transition: Cell<AnimatedValue>,
+        highlight_row: Cell<AnimatedValue>,
+        list_scroll: Cell<AnimatedValue>,
+        /// Progress of the staggered row entrance.
+        row_entrance: Cell<AnimatedValue>,
+        completion: RefCell<String>,
+        notice: RefCell<Option<String>>,
+        notice_timer: RefCell<Option<glib::SourceId>>,
         pub pinned: Cell<bool>,
-        wheel: Cell<f64>,
-        pub on_edit: OnceCell<Box<dyn Fn()>>,
-        pub on_pick: OnceCell<Box<dyn Fn()>>,
+        wheel_remainder: Cell<f64>,
+        pub on_input_changed: OnceCell<Box<dyn Fn()>>,
+        pub on_row_activated: OnceCell<Box<dyn Fn()>>,
         pub mode: Cell<Mode>,
-        old_mode: Cell<Mode>,
-        sign: Cell<Anim>,
-        /// 0 = away, 1 = in place. Position overshoots, so opacity has its own value.
-        place: Cell<Anim>,
-        alpha: Cell<Anim>,
-        bar: Cell<Anim>,
-        cursor_x: Cell<Anim>,
-        cursor_y: Cell<Anim>,
-        blink: Cell<Anim>,
+        previous_mode: Cell<Mode>,
+        prompt_transition: Cell<AnimatedValue>,
+        /// 0 is hidden, 1 is in place. Separate from the opacity because the position overshoots.
+        position: Cell<AnimatedValue>,
+        opacity: Cell<AnimatedValue>,
+        bar_height: Cell<AnimatedValue>,
+        cursor_x: Cell<AnimatedValue>,
+        cursor_y: Cell<AnimatedValue>,
+        cursor_opacity: Cell<AnimatedValue>,
         blink_timer: RefCell<Option<glib::SourceId>>,
         blinks_left: Cell<u32>,
-        hint: Cell<Anim>,
-        old_theme: Cell<Theme>,
+        hint_opacity: Cell<AnimatedValue>,
+        previous_theme: Cell<Theme>,
         theme: Cell<Theme>,
-        fade: Cell<Anim>,
-        ticking: Cell<bool>,
-        /// Set on show: the animation starts with the first frame, not while the surface is still being made.
-        waiting: Cell<bool>,
+        theme_transition: Cell<AnimatedValue>,
+        tick_active: Cell<bool>,
+        /// Delays the entrance animation until the first frame of a newly mapped surface.
+        entrance_pending: Cell<bool>,
         pub shown: Cell<bool>,
-        pub on_gone: OnceCell<Box<dyn Fn()>>,
+        pub on_hidden: OnceCell<Box<dyn Fn()>>,
     }
 
     impl Default for Card {
@@ -111,46 +112,46 @@ mod imp {
                 scroll: gtk4::ScrolledWindow::new(),
                 text: gtk4::TextView::new(),
                 transcript: Transcript::new(),
-                view: gtk4::ScrolledWindow::new(),
-                content: Cell::new(Anim::new(0.0)),
-                full: Cell::new(0.0),
-                scroll_to: Cell::new(Anim::new(0.0)),
-                follow: Cell::new(true),
+                transcript_view: gtk4::ScrolledWindow::new(),
+                content_height: Cell::new(AnimatedValue::new(0.0)),
+                expanded_height: Cell::new(0.0),
+                scroll_position: Cell::new(AnimatedValue::new(0.0)),
+                follow_output: Cell::new(true),
                 collapsed: Cell::new(false),
-                flash: Cell::new(Anim::new(0.0)),
+                flash_opacity: Cell::new(AnimatedValue::new(0.0)),
                 rows: RefCell::default(),
-                listing: Cell::new(false),
-                picked: Cell::new(0),
-                mix: Cell::new(Anim::new(0.0)),
-                highlight: Cell::new(Anim::new(0.0)),
-                list_scroll: Cell::new(Anim::new(0.0)),
-                arrive: Cell::new(Anim::new(1.0)),
-                ghost: RefCell::default(),
-                note: RefCell::default(),
-                note_timer: RefCell::default(),
+                list_open: Cell::new(false),
+                selected: Cell::new(0),
+                list_transition: Cell::new(AnimatedValue::new(0.0)),
+                highlight_row: Cell::new(AnimatedValue::new(0.0)),
+                list_scroll: Cell::new(AnimatedValue::new(0.0)),
+                row_entrance: Cell::new(AnimatedValue::new(1.0)),
+                completion: RefCell::default(),
+                notice: RefCell::default(),
+                notice_timer: RefCell::default(),
                 pinned: Cell::new(false),
-                wheel: Cell::new(0.0),
-                on_edit: OnceCell::new(),
-                on_pick: OnceCell::new(),
+                wheel_remainder: Cell::new(0.0),
+                on_input_changed: OnceCell::new(),
+                on_row_activated: OnceCell::new(),
                 mode: Cell::default(),
-                old_mode: Cell::default(),
-                sign: Cell::new(Anim::new(1.0)),
-                place: Cell::new(Anim::new(0.0)),
-                alpha: Cell::new(Anim::new(0.0)),
-                bar: Cell::new(Anim::new(BAR as f64)),
-                cursor_x: Cell::new(Anim::new(0.0)),
-                cursor_y: Cell::new(Anim::new(0.0)),
-                blink: Cell::new(Anim::new(1.0)),
+                previous_mode: Cell::default(),
+                prompt_transition: Cell::new(AnimatedValue::new(1.0)),
+                position: Cell::new(AnimatedValue::new(0.0)),
+                opacity: Cell::new(AnimatedValue::new(0.0)),
+                bar_height: Cell::new(AnimatedValue::new(BAR_HEIGHT as f64)),
+                cursor_x: Cell::new(AnimatedValue::new(0.0)),
+                cursor_y: Cell::new(AnimatedValue::new(0.0)),
+                cursor_opacity: Cell::new(AnimatedValue::new(1.0)),
                 blink_timer: RefCell::default(),
                 blinks_left: Cell::new(0),
-                hint: Cell::new(Anim::new(1.0)),
-                old_theme: Cell::default(),
+                hint_opacity: Cell::new(AnimatedValue::new(1.0)),
+                previous_theme: Cell::default(),
                 theme: Cell::default(),
-                fade: Cell::new(Anim::new(1.0)),
-                ticking: Cell::new(false),
-                waiting: Cell::new(false),
+                theme_transition: Cell::new(AnimatedValue::new(1.0)),
+                tick_active: Cell::new(false),
+                entrance_pending: Cell::new(false),
                 shown: Cell::new(false),
-                on_gone: OnceCell::new(),
+                on_hidden: OnceCell::new(),
             }
         }
     }
@@ -171,47 +172,69 @@ mod imp {
             self.scroll.set_child(Some(&self.text));
             self.scroll.set_propagate_natural_height(true);
             self.scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::External);
-            self.scroll.set_max_content_height(self.layout(INPUT_MAX).pixel_size().1);
-            self.view.set_child(Some(&self.transcript.root));
-            self.view.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::External);
-            self.view.set_parent(&*obj);
+            self.scroll.set_max_content_height(self.layout(MAX_INPUT_LINES).pixel_size().1);
+            self.transcript_view.set_child(Some(&self.transcript.root));
+            self.transcript_view.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::External);
+            self.transcript_view.set_parent(&*obj);
             self.scroll.set_parent(&*obj);
 
             let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
             wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            wheel.connect_scroll(glib::clone!(#[weak] obj, #[upgrade_or] glib::Propagation::Proceed, move |_, _, dy| {
-                let me = obj.imp();
-                let adj = me.view.vadjustment();
-                me.scroll_to.set(Anim::new(adj.value()));
-                me.follow.set(dy > 0.0 && adj.value() + adj.page_size() >= adj.upper() - 40.0);
-                glib::Propagation::Proceed
-            }));
-            self.view.add_controller(wheel);
-            self.watch_list();
-            self.view.vadjustment().connect_value_changed(glib::clone!(#[weak] obj, move |_| obj.queue_draw()));
+            wheel.connect_scroll(glib::clone!(
+                #[weak]
+                obj,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, _, dy| {
+                    let me = obj.imp();
+                    let adj = me.transcript_view.vadjustment();
+                    me.scroll_position.set(AnimatedValue::new(adj.value()));
+                    me.follow_output.set(dy > 0.0 && adj.value() + adj.page_size() >= adj.upper() - 40.0);
+                    glib::Propagation::Proceed
+                }
+            ));
+            self.transcript_view.add_controller(wheel);
+            self.connect_list_events();
+            self.transcript_view.vadjustment().connect_value_changed(glib::clone!(
+                #[weak]
+                obj,
+                move |_| obj.queue_draw()
+            ));
 
             let buffer = self.text.buffer();
-            // A prefix never enters the text, it becomes the prompt.
-            buffer.connect_insert_text(glib::clone!(#[weak] obj, move |buffer, at, text| {
-                let me = obj.imp();
-                if at.offset() == 0
-                    && me.mode.get() == Mode::Ask
-                    && let Some(first) = text.chars().next()
-                    && let Some(mode) = Mode::from_prefix(first)
-                {
-                    buffer.stop_signal_emission_by_name("insert-text");
-                    me.set_mode(mode);
-                    if text.len() > 1 {
-                        buffer.insert(at, &text[1..]);
+            // A typed prefix switches the mode instead of becoming part of the text.
+            buffer.connect_insert_text(glib::clone!(
+                #[weak]
+                obj,
+                move |buffer, at, text| {
+                    let me = obj.imp();
+                    if at.offset() == 0
+                        && me.mode.get() == Mode::Ask
+                        && let Some(first) = text.chars().next()
+                        && let Some(mode) = Mode::from_prefix(first)
+                    {
+                        buffer.stop_signal_emission_by_name("insert-text");
+                        me.set_mode(mode);
+                        if text.len() > 1 {
+                            buffer.insert(at, &text[1..]);
+                        }
                     }
                 }
-            }));
-            buffer.connect_changed(glib::clone!(#[weak] obj, move |b| obj.imp().edited(b)));
-            buffer.connect_cursor_position_notify(glib::clone!(#[weak] obj, move |_| obj.imp().wake_cursor()));
+            ));
+            buffer.connect_changed(glib::clone!(
+                #[weak]
+                obj,
+                move |b| obj.imp().on_text_changed(b)
+            ));
+            buffer.connect_cursor_position_notify(glib::clone!(
+                #[weak]
+                obj,
+                move |_| obj.imp().reset_cursor_blink()
+            ));
         }
 
         fn dispose(&self) {
-            self.view.unparent();
+            self.transcript_view.unparent();
             self.scroll.unparent();
         }
     }
@@ -219,59 +242,66 @@ mod imp {
     impl WidgetImpl for Card {
         fn measure(&self, o: gtk4::Orientation, _: i32) -> (i32, i32, i32, i32) {
             let size = match o {
-                gtk4::Orientation::Horizontal => width() + margin() + SPARE,
-                _ => self.max_height() + margin() + SPARE * 2,
+                gtk4::Orientation::Horizontal => width() + margin() + OVERSHOOT_PADDING,
+                _ => self.max_height() + margin() + OVERSHOOT_PADDING * 2,
             };
             (size, size, -1, -1)
         }
 
         fn size_allocate(&self, w: i32, h: i32, _: i32) {
             let now = self.now();
-            let (_, tall, _, _) = self.scroll.measure(gtk4::Orientation::Vertical, width() - TEXT_X - SIGN_X);
+            let (_, tall, _, _) = self.scroll.measure(gtk4::Orientation::Vertical, width() - TEXT_X - PROMPT_X);
             let line = self.line_height();
-            let pad = (BAR - line) as f64 / 2.0;
-            let wanted = (tall.max(line) as f64 + pad * 2.0).max(BAR as f64);
+            let pad = (BAR_HEIGHT - line) as f64 / 2.0;
+            let wanted = (tall.max(line) as f64 + pad * 2.0).max(BAR_HEIGHT as f64);
             let talk = if self.collapsed.get() || self.transcript.is_empty() {
                 0.0
             } else {
                 let (_, full, _, _) = self.transcript.root.measure(gtk4::Orientation::Vertical, width());
                 (full as f64).min(self.max_height() as f64 - wanted)
             };
-            let content = if self.listing.get() {
-                LIST_TOP + ROW * self.rows.borrow().len().min(ROWS) as f64
+            let content = if self.list_open.get() {
+                LIST_TOP + ROW_HEIGHT * self.rows.borrow().len().min(MAX_VISIBLE_ROWS) as f64
             } else {
                 talk
             };
-            if wanted != self.bar.get().target() || content != self.content.get().target() {
-                self.go(&self.bar, wanted, anim::DEFAULT_SPATIAL);
-                self.go(&self.content, content, anim::DEFAULT_SPATIAL);
+            if wanted != self.bar_height.get().target() || content != self.content_height.get().target() {
+                self.animate(&self.bar_height, wanted, animation::DEFAULT_SPATIAL);
+                self.animate(&self.content_height, content, animation::DEFAULT_SPATIAL);
                 self.update_input_region(w, h, wanted + content);
             }
             if talk > 0.0 {
-                self.full.set(talk);
+                self.expanded_height.set(talk);
             }
-            let visible = !self.transcript.is_empty() && (talk > 0.0 || self.content.get().moving());
-            self.view.set_child_visible(visible);
+            let visible = !self.transcript.is_empty() && (talk > 0.0 || self.content_height.get().is_animating());
+            self.transcript_view.set_child_visible(visible);
             if visible {
-                // Hung from the top edge of the card, at its final height: text never jumps while the card grows.
-                let top = (h - margin()) as f64 - self.bar.get().at(now) - self.content.get().at(now);
+                // Allocated at the final height and aligned to the top, so that text doesn't move while the card grows.
+                let top = (h - margin()) as f64
+                    - self.bar_height.get().value_at(now)
+                    - self.content_height.get().value_at(now);
                 let at = graphene::Point::new((w - margin() - width()) as f32, top as f32);
-                self.view.allocate(width(), self.full.get() as i32, -1, Some(gsk::Transform::new().translate(&at)));
-                let adj = self.view.vadjustment();
+                self.transcript_view.allocate(
+                    width(),
+                    self.expanded_height.get() as i32,
+                    -1,
+                    Some(gsk::Transform::new().translate(&at)),
+                );
+                let adj = self.transcript_view.vadjustment();
                 let end = (adj.upper() - adj.page_size()).max(0.0);
-                if self.follow.get() && self.scroll_to.get().target() != end {
-                    self.go_from(&self.scroll_to, adj.value(), end, anim::DEFAULT_EFFECTS);
+                if self.follow_output.get() && self.scroll_position.get().target() != end {
+                    self.animate_from(&self.scroll_position, adj.value(), end, animation::DEFAULT_EFFECTS);
                 }
             }
-            let top = (h - margin()) as f64 - self.bar.get().at(now) + pad;
+            let top = (h - margin()) as f64 - self.bar_height.get().value_at(now) + pad;
             let at = graphene::Point::new((w - margin() - width() + TEXT_X) as f32, top as f32);
             self.scroll.allocate(
-                width() - TEXT_X - SIGN_X,
+                width() - TEXT_X - PROMPT_X,
                 tall.max(line),
                 -1,
                 Some(gsk::Transform::new().translate(&at)),
             );
-            // Everything fits, but GTK had already scrolled to the cursor before the bar grew.
+            // GTK scrolls to the cursor before the bar has grown. Undo that when everything fits.
             if tall < self.scroll.max_content_height() {
                 self.scroll.vadjustment().set_value(0.0);
             }
@@ -279,25 +309,25 @@ mod imp {
 
         fn snapshot(&self, snap: &gtk4::Snapshot) {
             let now = self.now();
-            let alpha = self.alpha.get().at(now).clamp(0.0, 1.0);
+            let alpha = self.opacity.get().value_at(now).clamp(0.0, 1.0);
             if alpha <= 0.0 {
                 return;
             }
             let obj = self.obj();
-            let theme = self.theme_now(now);
-            let place = self.place.get().at(now);
+            let theme = self.current_theme(now);
+            let place = self.position.get().value_at(now);
             let (w, h) = (obj.width() as f32, obj.height() as f32);
-            let bar = self.bar.get().at(now) as f32;
+            let bar = self.bar_height.get().value_at(now) as f32;
             let (left, bottom) = (w - (margin() + width()) as f32, h - margin() as f32);
-            let tall = bar + (self.content.get().at(now) as f32).max(0.0);
+            let tall = bar + (self.content_height.get().value_at(now) as f32).max(0.0);
             let rect = graphene::Rect::new(left, bottom - tall, width() as f32, tall);
 
             snap.save();
             snap.push_opacity(alpha);
-            // Rise and scale around the middle of the bottom edge.
-            let scale = (1.0 - SHRINK * (1.0 - place)) as f32;
+            // Translate and scale around the centre of the bottom edge.
+            let scale = (1.0 - SCALE_REDUCTION * (1.0 - place)) as f32;
             let middle = left + width() as f32 / 2.0;
-            snap.translate(&graphene::Point::new(middle, bottom + (RISE * (1.0 - place)) as f32));
+            snap.translate(&graphene::Point::new(middle, bottom + (SLIDE_DISTANCE * (1.0 - place)) as f32));
             snap.scale(scale, scale);
             snap.translate(&graphene::Point::new(-middle, -bottom));
 
@@ -305,8 +335,8 @@ mod imp {
             snap.append_color(&theme.card, &rect);
             if tall > bar {
                 let area = graphene::Rect::new(left, bottom - tall, width() as f32, tall - bar);
-                let mix = self.mix.get().at(now).clamp(0.0, 1.0);
-                if mix < 1.0 && self.view.is_child_visible() {
+                let mix = self.list_transition.get().value_at(now).clamp(0.0, 1.0);
+                if mix < 1.0 && self.transcript_view.is_child_visible() {
                     snap.push_opacity(1.0 - mix);
                     self.draw_content(snap, &theme, area);
                     snap.pop();
@@ -320,8 +350,8 @@ mod imp {
                 }
             }
             let line = self.line_height() as f32;
-            let first = bottom - bar + (BAR as f32 - line) / 2.0;
-            self.draw_sign(snap, &theme, left + SIGN_X as f32, first, now);
+            let first = bottom - bar + (BAR_HEIGHT as f32 - line) / 2.0;
+            self.draw_prompt(snap, &theme, left + PROMPT_X as f32, first, now);
             self.draw_input(snap, &theme, left + TEXT_X as f32, first, now);
             if self.pinned.get() {
                 let icon = self.layout("keep");
@@ -330,12 +360,12 @@ mod imp {
                 icon.set_font_description(Some(&font));
                 let (w, h) = icon.pixel_size();
                 snap.save();
-                let (x, y) = (left + (width() - 14 - w) as f32, bottom - (BAR + h) as f32 / 2.0);
+                let (x, y) = (left + (width() - 14 - w) as f32, bottom - (BAR_HEIGHT + h) as f32 / 2.0);
                 snap.translate(&graphene::Point::new(x, y));
                 snap.append_layout(&icon, &theme.accent);
                 snap.restore();
             }
-            let flash = self.flash.get().at(now) as f32;
+            let flash = self.flash_opacity.get().value_at(now) as f32;
             if flash > 0.0 {
                 snap.append_color(&theme.accent.with_alpha(flash), &rect);
             }
@@ -349,9 +379,9 @@ mod imp {
     impl Card {
         fn draw_content(&self, snap: &gtk4::Snapshot, theme: &Theme, area: graphene::Rect) {
             snap.push_clip(&area);
-            self.obj().snapshot_child(&self.view, snap);
-            // Text that continues beyond an edge melts into it.
-            let adj = self.view.vadjustment();
+            self.obj().snapshot_child(&self.transcript_view, snap);
+            // Fade out text that continues beyond an edge.
+            let adj = self.transcript_view.vadjustment();
             let above = adj.value();
             let below = adj.upper() - adj.page_size() - adj.value();
             for (hidden, y, inwards) in [(above, area.y(), 1.0f32), (below, area.y() + area.height(), -1.0)] {
@@ -370,18 +400,23 @@ mod imp {
             snap.pop();
         }
 
-        /// Upwards from `bottom`.
+        /// Draws the rows upwards from `bottom`.
         fn draw_list(&self, snap: &gtk4::Snapshot, theme: &Theme, left: f32, bottom: f32, now: i64) {
             let rows = self.rows.borrow();
-            let scroll = self.list_scroll.get().at(now);
-            let row = ROW as f32;
-            let top = |i: f64| bottom - ((i + 1.0 - scroll) * ROW) as f32;
-            let box_ = graphene::Rect::new(left + 8.0, top(self.highlight.get().at(now)), width() as f32 - 16.0, row);
+            let scroll = self.list_scroll.get().value_at(now);
+            let row = ROW_HEIGHT as f32;
+            let top = |i: f64| bottom - ((i + 1.0 - scroll) * ROW_HEIGHT) as f32;
+            let box_ = graphene::Rect::new(
+                left + 8.0,
+                top(self.highlight_row.get().value_at(now)),
+                width() as f32 - 16.0,
+                row,
+            );
             snap.push_rounded_clip(&gsk::RoundedRect::from_rect(box_, row / 2.0));
             snap.append_color(&theme.selected, &box_);
             snap.pop();
-            // 0..1 stands for the time the whole parade takes: 20 ms per row and 150 ms for each.
-            let clock = self.arrive.get().at(now) * PARADE.length();
+            // Each row takes 150 ms and starts 20 ms after the previous one.
+            let clock = self.row_entrance.get().value_at(now) * ROW_ENTRANCE.length();
             let text = |t: &str, small: bool, color: gdk::RGBA, x: f32, y: f32, room: f32| -> f32 {
                 let layout = self.layout(t);
                 if small {
@@ -403,7 +438,7 @@ mod imp {
             };
             for (i, r) in rows.iter().enumerate() {
                 let place = i as f64 - scroll;
-                if !(-1.0..=ROWS as f64).contains(&place) {
+                if !(-1.0..=MAX_VISIBLE_ROWS as f64).contains(&place) {
                     continue;
                 }
                 let come = ((clock - place.max(0.0) * 20.0) / 150.0).clamp(0.0, 1.0);
@@ -412,140 +447,166 @@ mod imp {
                 }
                 snap.push_opacity(come);
                 let y = top(i as f64) + 6.0 * (1.0 - come as f32);
-                let (start, end) = (left + SIGN_X as f32, left + (width() - SIGN_X) as f32);
-                let accent = if r.alert { theme.error } else { theme.accent };
+                let (start, end) = (left + PROMPT_X as f32, left + (width() - PROMPT_X) as f32);
+                let accent = if r.is_warning { theme.error } else { theme.accent };
                 let help = self.layout(&r.help).pixel_size().0 as f32 * (small_size() / font_size()) as f32;
                 let room = end - start - if r.help.is_empty() { 0.0 } else { help + 16.0 };
                 let mut x = start;
-                x += text(r.mode.sign(), false, accent, x, y, 20.0) + if r.mode == Mode::Ask { 8.0 } else { 2.0 };
-                x += text(&r.name, false, if r.alert { theme.error } else { theme.text }, x, y, room - (x - start));
+                x += text(r.mode.symbol(), false, accent, x, y, 20.0) + if r.mode == Mode::Ask { 8.0 } else { 2.0 };
+                x +=
+                    text(&r.name, false, if r.is_warning { theme.error } else { theme.text }, x, y, room - (x - start));
                 if !r.args.is_empty() {
-                    text(&r.args, false, theme.quiet, x + 8.0, y, room - (x + 8.0 - start));
+                    text(&r.args, false, theme.muted, x + 8.0, y, room - (x + 8.0 - start));
                 }
-                text(&r.help, true, if r.alert { theme.error } else { theme.quiet }, end - help, y, help + 4.0);
+                text(&r.help, true, if r.is_warning { theme.error } else { theme.muted }, end - help, y, help + 4.0);
                 snap.pop();
             }
         }
 
-        fn watch_list(&self) {
+        fn connect_list_events(&self) {
             let obj = self.obj();
             let over = |obj: &super::Card, x: f64, y: f64| -> Option<usize> {
                 let me = obj.imp();
-                let from = (obj.height() - margin()) as f64 - me.bar.get().target() - y;
+                let from = (obj.height() - margin()) as f64 - me.bar_height.get().target() - y;
                 let left = (obj.width() - margin() - width()) as f64;
-                if !me.listing.get() || from < 0.0 || from >= ROW * ROWS as f64 || x < left || x > left + width() as f64 {
+                if !me.list_open.get()
+                    || from < 0.0
+                    || from >= ROW_HEIGHT * MAX_VISIBLE_ROWS as f64
+                    || x < left
+                    || x > left + width() as f64
+                {
                     return None;
                 }
-                let i = (from / ROW + me.list_scroll.get().target()) as usize;
+                let i = (from / ROW_HEIGHT + me.list_scroll.get().target()) as usize;
                 (i < me.rows.borrow().len()).then_some(i)
             };
             let last = Cell::new((0.0, 0.0));
             let motion = gtk4::EventControllerMotion::new();
-            motion.connect_motion(glib::clone!(#[weak] obj, move |_, x, y| {
-                // Only a mouse that really moves, not the list moving under it.
-                if last.replace((x, y)) != (x, y) && let Some(i) = over(&obj, x, y) {
-                    obj.imp().pick(i);
-                }
-            }));
-            obj.add_controller(motion);
-            let click = gtk4::GestureClick::new();
-            click.connect_released(glib::clone!(#[weak] obj, move |_, _, x, y| {
-                if let Some(i) = over(&obj, x, y) {
-                    obj.imp().pick(i);
-                    if let Some(f) = obj.imp().on_pick.get() {
-                        f();
+            motion.connect_motion(glib::clone!(
+                #[weak]
+                obj,
+                move |_, x, y| {
+                    // Ignore events caused by the list moving under a stationary pointer.
+                    if last.replace((x, y)) != (x, y)
+                        && let Some(i) = over(&obj, x, y)
+                    {
+                        obj.imp().select_row(i);
                     }
                 }
-            }));
+            ));
+            obj.add_controller(motion);
+            let click = gtk4::GestureClick::new();
+            click.connect_released(glib::clone!(
+                #[weak]
+                obj,
+                move |_, _, x, y| {
+                    if let Some(i) = over(&obj, x, y) {
+                        obj.imp().select_row(i);
+                        if let Some(f) = obj.imp().on_row_activated.get() {
+                            f();
+                        }
+                    }
+                }
+            ));
             obj.add_controller(click);
             let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
-            wheel.connect_scroll(glib::clone!(#[weak] obj, #[upgrade_or] glib::Propagation::Proceed, move |c, _, dy| {
-                let me = obj.imp();
-                if !me.listing.get() {
-                    return glib::Propagation::Proceed;
+            wheel.connect_scroll(glib::clone!(
+                #[weak]
+                obj,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |c, _, dy| {
+                    let me = obj.imp();
+                    if !me.list_open.get() {
+                        return glib::Propagation::Proceed;
+                    }
+                    let lines = if c.unit() == gdk::ScrollUnit::Wheel { dy } else { dy / 30.0 };
+                    let sum = me.wheel_remainder.get() - lines;
+                    me.wheel_remainder.set(sum.fract());
+                    me.move_selection(sum.trunc() as i32);
+                    glib::Propagation::Stop
                 }
-                let lines = if c.unit() == gdk::ScrollUnit::Wheel { dy } else { dy / 30.0 };
-                let sum = me.wheel.get() - lines;
-                me.wheel.set(sum.fract());
-                me.pick_by(sum.trunc() as i32);
-                glib::Propagation::Stop
-            }));
+            ));
             obj.add_controller(wheel);
         }
 
-        pub fn pick_by(&self, by: i32) {
+        pub fn move_selection(&self, by: i32) {
             let len = self.rows.borrow().len();
             if len > 0 {
-                self.pick((self.picked.get() as i32 + by).clamp(0, len as i32 - 1) as usize);
+                self.select_row((self.selected.get() as i32 + by).clamp(0, len as i32 - 1) as usize);
             }
         }
 
-        pub fn pick(&self, i: usize) {
-            self.picked.set(i);
-            self.go(&self.highlight, i as f64, anim::FAST_EFFECTS);
+        pub fn select_row(&self, i: usize) {
+            self.selected.set(i);
+            self.animate(&self.highlight_row, i as f64, animation::FAST_EFFECTS);
             let first = self.list_scroll.get().target();
-            let to = first.min(i as f64).max(i as f64 - (ROWS - 1) as f64);
-            self.go(&self.list_scroll, to, anim::DEFAULT_EFFECTS);
+            let to = first.min(i as f64).max(i as f64 - (MAX_VISIBLE_ROWS - 1) as f64);
+            self.animate(&self.list_scroll, to, animation::DEFAULT_EFFECTS);
         }
 
-        /// An empty list goes away.
+        /// Replaces the suggestions. An empty list closes it.
         pub fn set_rows(&self, rows: Vec<Row>) {
             let on = !rows.is_empty();
-            let was = self.listing.replace(on);
+            let was = self.list_open.replace(on);
             if on {
                 self.rows.replace(rows);
-                self.picked.set(0);
-                self.list_scroll.set(Anim::new(0.0));
+                self.selected.set(0);
+                self.list_scroll.set(AnimatedValue::new(0.0));
                 if was {
-                    self.go(&self.highlight, 0.0, anim::FAST_EFFECTS);
+                    self.animate(&self.highlight_row, 0.0, animation::FAST_EFFECTS);
                 } else {
-                    self.highlight.set(Anim::new(0.0));
-                    self.arrive.set(Anim::new(0.0));
-                    self.go(&self.arrive, 1.0, PARADE);
+                    self.highlight_row.set(AnimatedValue::new(0.0));
+                    self.row_entrance.set(AnimatedValue::new(0.0));
+                    self.animate(&self.row_entrance, 1.0, ROW_ENTRANCE);
                 }
             }
             if on != was {
-                self.view.set_can_target(!on);
-                self.go(&self.mix, if on { 1.0 } else { 0.0 }, anim::FAST_EFFECTS);
+                self.transcript_view.set_can_target(!on);
+                self.animate(&self.list_transition, if on { 1.0 } else { 0.0 }, animation::FAST_EFFECTS);
             }
             self.obj().queue_resize();
         }
 
-        pub fn set_ghost(&self, ghost: String) {
-            self.ghost.replace(ghost);
+        pub fn set_completion(&self, ghost: String) {
+            self.completion.replace(ghost);
             self.obj().queue_draw();
         }
 
-        /// A word in the empty input, for a moment.
-        pub fn say(&self, note: &str) {
-            self.note.replace(Some(note.into()));
-            self.hint.set(Anim::new(0.0));
-            self.go(&self.hint, 1.0, anim::DEFAULT_EFFECTS);
+        /// Briefly shows a message in the empty input.
+        pub fn show_notice(&self, note: &str) {
+            self.notice.replace(Some(note.into()));
+            self.hint_opacity.set(AnimatedValue::new(0.0));
+            self.animate(&self.hint_opacity, 1.0, animation::DEFAULT_EFFECTS);
             let obj = self.obj();
-            let end = glib::clone!(#[weak] obj, move || {
-                let me = obj.imp();
-                me.note_timer.take();
-                me.note.take();
-                me.hint.set(Anim::new(0.0));
-                me.go(&me.hint, 1.0, anim::DEFAULT_EFFECTS);
-            });
+            let end = glib::clone!(
+                #[weak]
+                obj,
+                move || {
+                    let me = obj.imp();
+                    me.notice_timer.take();
+                    me.notice.take();
+                    me.hint_opacity.set(AnimatedValue::new(0.0));
+                    me.animate(&me.hint_opacity, 1.0, animation::DEFAULT_EFFECTS);
+                }
+            );
             let id = glib::timeout_add_local_once(std::time::Duration::from_millis(1800), end);
-            if let Some(old) = self.note_timer.replace(Some(id)) {
+            if let Some(old) = self.notice_timer.replace(Some(id)) {
                 old.remove();
             }
         }
 
-        fn draw_sign(&self, snap: &gtk4::Snapshot, theme: &Theme, x: f32, y: f32, now: i64) {
-            let t = self.sign.get().at(now) as f32;
+        fn draw_prompt(&self, snap: &gtk4::Snapshot, theme: &Theme, x: f32, y: f32, now: i64) {
+            let t = self.prompt_transition.get().value_at(now) as f32;
             let sign = |mode: Mode, alpha: f32, dy: f32| {
                 if alpha > 0.0 {
                     snap.save();
                     snap.translate(&graphene::Point::new(x, y + dy));
-                    snap.append_layout(&self.layout(mode.sign()), &theme.accent.with_alpha(alpha));
+                    snap.append_layout(&self.layout(mode.symbol()), &theme.accent.with_alpha(alpha));
                     snap.restore();
                 }
             };
-            sign(self.old_mode.get(), 1.0 - t, -5.0 * t);
+            sign(self.previous_mode.get(), 1.0 - t, -5.0 * t);
             sign(self.mode.get(), t, 5.0 * (1.0 - t));
         }
 
@@ -554,28 +615,29 @@ mod imp {
             let buffer = self.text.buffer();
             let cell = self.cell_width();
 
-            let hint = self.hint.get().at(now) as f32;
+            let hint = self.hint_opacity.get().value_at(now) as f32;
             if hint > 0.0 && buffer.char_count() == 0 {
                 snap.save();
                 snap.translate(&graphene::Point::new(x + cell + 5.0, y));
-                let note = self.note.borrow();
+                let note = self.notice.borrow();
                 let (words, strength) = note.as_deref().map_or((self.mode.get().hint(), 0.6), |n| (n, 1.0));
-                snap.append_layout(&self.layout(words), &theme.quiet.with_alpha(hint * strength));
+                snap.append_layout(&self.layout(words), &theme.muted.with_alpha(hint * strength));
                 snap.restore();
             }
 
-            // Where the cursor belongs, relative to the text view.
+            // Cursor position relative to the text view.
             let (spot, _) = self.text.cursor_locations(None);
             let (cx, cy) = self.text.buffer_to_window_coords(gtk4::TextWindowType::Widget, spot.x(), spot.y());
             for (value, to) in [(&self.cursor_x, cx as f64), (&self.cursor_y, cy as f64)] {
                 if value.get().target() != to {
-                    self.go(value, to, anim::FAST_EFFECTS);
+                    self.animate(value, to, animation::FAST_EFFECTS);
                 }
             }
 
-            // What Tab would add, right where it would go.
-            let ghost = self.ghost.borrow();
-            let ghost = if hint == 0.0 && buffer.cursor_position() == buffer.char_count() { ghost.as_str() } else { "" };
+            // Inline completion after the cursor.
+            let ghost = self.completion.borrow();
+            let ghost =
+                if hint == 0.0 && buffer.cursor_position() == buffer.char_count() { ghost.as_str() } else { "" };
             let draw_ghost = |color: gdk::RGBA| {
                 if !ghost.is_empty() {
                     snap.save();
@@ -584,8 +646,8 @@ mod imp {
                     snap.restore();
                 }
             };
-            snap.push_clip(&graphene::Rect::new(x, y - 20.0, (width() - TEXT_X - SIGN_X) as f32, 200.0));
-            draw_ghost(theme.quiet.with_alpha(0.6));
+            snap.push_clip(&graphene::Rect::new(x, y - 20.0, (width() - TEXT_X - PROMPT_X) as f32, 200.0));
+            draw_ghost(theme.muted.with_alpha(0.6));
             snap.pop();
 
             if buffer.has_selection() {
@@ -593,18 +655,18 @@ mod imp {
                 return;
             }
             let block = graphene::Rect::new(
-                x + self.cursor_x.get().at(now) as f32,
-                y + self.cursor_y.get().at(now) as f32,
+                x + self.cursor_x.get().value_at(now) as f32,
+                y + self.cursor_y.get().value_at(now) as f32,
                 cell,
                 spot.height() as f32,
             );
             let block = gsk::RoundedRect::from_rect(block, 2.0);
-            let shine = self.blink.get().at(now) as f32;
+            let shine = self.cursor_opacity.get().value_at(now) as f32;
             snap.push_rounded_clip(&block);
             snap.append_color(&theme.accent.with_alpha(shine), block.bounds());
             snap.pop();
             obj.snapshot_child(&self.scroll, snap);
-            // The letters under the block, once more in the colour that belongs on the accent.
+            // Redraw the character under the block cursor in a contrasting colour.
             if shine > 0.0 && buffer.char_count() > 0 {
                 let c = theme.on_accent;
                 let mut only_alpha = [0.0; 16];
@@ -640,7 +702,7 @@ mod imp {
         }
 
         pub fn max_height(&self) -> i32 {
-            // Of the shortest screen, so the surface fits on any of them.
+            // Based on the shortest monitor, so that the surface fits on all of them.
             let shortest = gdk::Display::default()
                 .map(|d| d.monitors())
                 .and_then(|m| m.iter::<gdk::Monitor>().flatten().map(|m| m.geometry().height()).min())
@@ -648,36 +710,37 @@ mod imp {
             shortest * config::get().max_height / 100
         }
 
-        /// Clicks beside the card must reach whatever is under it.
+        /// Limits pointer input to the card, so that clicks beside it reach the windows below.
         fn update_input_region(&self, w: i32, h: i32, height: f64) {
             if let Some(surface) = self.obj().native().and_then(|n| n.surface()) {
                 let height = height.ceil() as i32;
-                let card = gtk4::cairo::RectangleInt::new(w - margin() - width(), h - margin() - height, width(), height);
+                let card =
+                    gtk4::cairo::RectangleInt::new(w - margin() - width(), h - margin() - height, width(), height);
                 surface.set_input_region(Some(&gtk4::cairo::Region::create_rectangle(&card)));
             }
         }
 
         pub fn refresh_input_region(&self) {
             let obj = self.obj();
-            let height = self.bar.get().target() + self.content.get().target();
+            let height = self.bar_height.get().target() + self.content_height.get().target();
             self.update_input_region(obj.width(), obj.height(), height);
         }
 
-        // ---- text ----
+        // --- Text ---
 
-        fn edited(&self, buffer: &gtk4::TextBuffer) {
+        fn on_text_changed(&self, buffer: &gtk4::TextBuffer) {
             if buffer.char_count() > 0 {
-                self.hint.set(Anim::new(0.0));
+                self.hint_opacity.set(AnimatedValue::new(0.0));
             } else {
-                self.go(&self.hint, 1.0, anim::DEFAULT_EFFECTS);
+                self.animate(&self.hint_opacity, 1.0, animation::DEFAULT_EFFECTS);
             }
-            self.wake_cursor();
+            self.reset_cursor_blink();
             self.obj().queue_resize();
-            self.tell();
+            self.notify_input_changed();
         }
 
-        fn tell(&self) {
-            if let Some(f) = self.on_edit.get() {
+        fn notify_input_changed(&self) {
+            if let Some(f) = self.on_input_changed.get() {
                 f();
             }
         }
@@ -686,24 +749,24 @@ mod imp {
             if mode == self.mode.get() {
                 return;
             }
-            self.old_mode.set(self.mode.replace(mode));
-            self.sign.set(Anim::new(0.0));
-            self.go(&self.sign, 1.0, anim::FAST_EFFECTS);
-            self.hint.set(Anim::new(0.0));
-            self.go(&self.hint, 1.0, anim::DEFAULT_EFFECTS);
-            self.wake_cursor();
-            self.tell();
+            self.previous_mode.set(self.mode.replace(mode));
+            self.prompt_transition.set(AnimatedValue::new(0.0));
+            self.animate(&self.prompt_transition, 1.0, animation::FAST_EFFECTS);
+            self.hint_opacity.set(AnimatedValue::new(0.0));
+            self.animate(&self.hint_opacity, 1.0, animation::DEFAULT_EFFECTS);
+            self.reset_cursor_blink();
+            self.notify_input_changed();
         }
 
-        // ---- cursor ----
+        // --- Cursor ---
 
-        /// Solid while typing, then a soft blink.
-        pub fn wake_cursor(&self) {
+        /// Shows a solid cursor and restarts the blink timer.
+        pub fn reset_cursor_blink(&self) {
             self.stop_blinking();
-            self.go(&self.blink, 1.0, anim::FAST_EFFECTS);
-            self.blinks_left.set(BLINKS);
-            if self.shown.get() && self.motion() {
-                self.blink_later();
+            self.animate(&self.cursor_opacity, 1.0, animation::FAST_EFFECTS);
+            self.blinks_left.set(MAX_BLINKS);
+            if self.shown.get() && self.animations_enabled() {
+                self.schedule_blink();
             }
             self.obj().queue_draw();
         }
@@ -714,28 +777,32 @@ mod imp {
             }
         }
 
-        fn blink_later(&self) {
+        fn schedule_blink(&self) {
             let obj = self.obj();
             let id = glib::timeout_add_local_once(
-                std::time::Duration::from_millis(BLINK_HOLD),
-                glib::clone!(#[weak] obj, move || {
-                    let me = obj.imp();
-                    me.blink_timer.take();
-                    let lit = me.blink.get().target() > 0.5;
-                    if lit && me.blinks_left.get() == 0 {
-                        return;
+                std::time::Duration::from_millis(BLINK_INTERVAL_MS),
+                glib::clone!(
+                    #[weak]
+                    obj,
+                    move || {
+                        let me = obj.imp();
+                        me.blink_timer.take();
+                        let lit = me.cursor_opacity.get().target() > 0.5;
+                        if lit && me.blinks_left.get() == 0 {
+                            return;
+                        }
+                        me.blinks_left.set(me.blinks_left.get().saturating_sub(1));
+                        me.animate(&me.cursor_opacity, if lit { 0.12 } else { 1.0 }, animation::DEFAULT_EFFECTS);
+                        me.schedule_blink();
                     }
-                    me.blinks_left.set(me.blinks_left.get().saturating_sub(1));
-                    me.go(&me.blink, if lit { 0.12 } else { 1.0 }, anim::DEFAULT_EFFECTS);
-                    me.blink_later();
-                }),
+                ),
             );
             self.blink_timer.replace(Some(id));
         }
 
-        // ---- animation ----
+        // --- Animation ---
 
-        fn motion(&self) -> bool {
+        fn animations_enabled(&self) -> bool {
             self.obj().settings().is_gtk_enable_animations()
         }
 
@@ -743,61 +810,74 @@ mod imp {
             self.obj().frame_clock().map_or_else(glib::monotonic_time, |c| c.frame_time())
         }
 
-        fn go(&self, value: &Cell<Anim>, to: f64, curve: anim::Curve) {
+        fn animate(&self, value: &Cell<AnimatedValue>, to: f64, curve: animation::Curve) {
             let mut a = value.get();
-            // Off the screen there is nothing to animate.
-            if self.motion() && self.obj().is_mapped() {
-                // The frame clock stands still between animations, so start from the real time.
-                a.go(to, curve, glib::monotonic_time().max(self.now()));
+            // Skip animations while the window isn't mapped.
+            if self.animations_enabled() && self.obj().is_mapped() {
+                // The frame clock doesn't advance while idle, so use the current time.
+                a.animate_to(to, curve, glib::monotonic_time().max(self.now()));
             } else {
-                a.jump(to);
+                a.set(to);
             }
             value.set(a);
             self.tick();
         }
 
-        /// For values something else may have moved in the meantime.
-        fn go_from(&self, value: &Cell<Anim>, from: f64, to: f64, curve: anim::Curve) {
-            if !value.get().moving() {
-                value.set(Anim::new(from));
+        /// Like `animate`, but starts from `from` if the value isn't already being animated.
+        fn animate_from(&self, value: &Cell<AnimatedValue>, from: f64, to: f64, curve: animation::Curve) {
+            if !value.get().is_animating() {
+                value.set(AnimatedValue::new(from));
             }
-            self.go(value, to, curve);
+            self.animate(value, to, curve);
         }
 
-        fn all(&self) -> [&Cell<Anim>; 16] {
+        fn animated_values(&self) -> [&Cell<AnimatedValue>; 16] {
             [
-                &self.sign, &self.place, &self.alpha, &self.bar, &self.cursor_x, &self.cursor_y, &self.blink,
-                &self.hint, &self.fade, &self.content, &self.scroll_to, &self.flash,
-                &self.mix, &self.highlight, &self.list_scroll, &self.arrive,
+                &self.prompt_transition,
+                &self.position,
+                &self.opacity,
+                &self.bar_height,
+                &self.cursor_x,
+                &self.cursor_y,
+                &self.cursor_opacity,
+                &self.hint_opacity,
+                &self.theme_transition,
+                &self.content_height,
+                &self.scroll_position,
+                &self.flash_opacity,
+                &self.list_transition,
+                &self.highlight_row,
+                &self.list_scroll,
+                &self.row_entrance,
             ]
         }
 
-        /// Draw frames for as long as something moves, and not one more.
+        /// Requests frames until all animations have finished.
         fn tick(&self) {
             let obj = self.obj();
             obj.queue_draw();
-            // While hidden only a new opening may start the frames.
-            if !obj.is_mapped() && !self.waiting.get() {
+            // While unmapped, only a pending entrance may start the frame callback.
+            if !obj.is_mapped() && !self.entrance_pending.get() {
                 return;
             }
-            if self.ticking.replace(true) {
+            if self.tick_active.replace(true) {
                 return;
             }
             obj.add_tick_callback(|obj, clock| {
                 let me = obj.imp();
                 let now = clock.frame_time();
-                if me.waiting.replace(false) {
-                    me.enter(now);
+                if me.entrance_pending.replace(false) {
+                    me.start_entrance(now);
                 }
-                let resizing = me.bar.get().moving() || me.content.get().moving();
-                if me.scroll_to.get().moving() {
-                    me.view.vadjustment().set_value(me.scroll_to.get().at(now));
+                let resizing = me.bar_height.get().is_animating() || me.content_height.get().is_animating();
+                if me.scroll_position.get().is_animating() {
+                    me.transcript_view.vadjustment().set_value(me.scroll_position.get().value_at(now));
                 }
                 let mut moving = me.transcript.is_fading();
                 me.transcript.fade(now);
-                for value in me.all() {
+                for value in me.animated_values() {
                     let mut a = value.get();
-                    moving |= a.settle(now);
+                    moving |= a.finish_if_done(now);
                     value.set(a);
                 }
                 if resizing {
@@ -807,9 +887,9 @@ mod imp {
                 if moving {
                     return glib::ControlFlow::Continue;
                 }
-                me.ticking.set(false);
+                me.tick_active.set(false);
                 if !me.shown.get()
-                    && let Some(gone) = me.on_gone.get()
+                    && let Some(gone) = me.on_hidden.get()
                 {
                     gone();
                 }
@@ -817,61 +897,71 @@ mod imp {
             });
         }
 
-        /// Something was added above the input.
+        /// Updates the layout after a transcript change.
         pub fn content_changed(&self) {
             self.obj().queue_resize();
             self.tick();
         }
 
-        /// By part of a page.
-        pub fn page(&self, pages: f64) {
-            let adj = self.view.vadjustment();
+        /// Scrolls the transcript by a fraction of its visible height.
+        pub fn scroll_pages(&self, pages: f64) {
+            let adj = self.transcript_view.vadjustment();
             let end = (adj.upper() - adj.page_size()).max(0.0);
-            let base = if self.scroll_to.get().moving() { self.scroll_to.get().target() } else { adj.value() };
+            let base = if self.scroll_position.get().is_animating() {
+                self.scroll_position.get().target()
+            } else {
+                adj.value()
+            };
             let to = (base + pages * adj.page_size()).clamp(0.0, end);
-            self.follow.set(to >= end);
-            self.go_from(&self.scroll_to, adj.value(), to, anim::DEFAULT_SPATIAL);
+            self.follow_output.set(to >= end);
+            self.animate_from(&self.scroll_position, adj.value(), to, animation::DEFAULT_SPATIAL);
         }
 
         pub fn flash(&self) {
-            self.flash.set(Anim::new(0.28));
-            self.go(&self.flash, 0.0, anim::THEME);
+            self.flash_opacity.set(AnimatedValue::new(0.28));
+            self.animate(&self.flash_opacity, 0.0, animation::THEME);
         }
 
-        fn enter(&self, now: i64) {
-            // One frame ahead, so that the very first frame already shows something.
+        fn start_entrance(&self, now: i64) {
+            // Start one frame (at 120 Hz) early, so that the first frame is already visible.
             let start = now - 8_333;
-            for (value, curve) in [(&self.place, anim::FAST_SPATIAL), (&self.alpha, anim::DEFAULT_EFFECTS)] {
+            for (value, curve) in
+                [(&self.position, animation::FAST_SPATIAL), (&self.opacity, animation::DEFAULT_EFFECTS)]
+            {
                 let mut a = value.get();
-                if self.motion() { a.go(1.0, curve, start) } else { a.jump(1.0) }
+                if self.animations_enabled() {
+                    a.animate_to(1.0, curve, start)
+                } else {
+                    a.set(1.0)
+                }
                 value.set(a);
             }
         }
 
-        pub fn show(&self, fresh: bool) {
+        pub fn show(&self, newly_mapped: bool) {
             self.shown.set(true);
-            if fresh {
-                self.waiting.set(true);
+            if newly_mapped {
+                self.entrance_pending.set(true);
                 self.tick();
             } else {
-                self.go(&self.place, 1.0, anim::FAST_SPATIAL);
-                self.go(&self.alpha, 1.0, anim::DEFAULT_EFFECTS);
+                self.animate(&self.position, 1.0, animation::FAST_SPATIAL);
+                self.animate(&self.opacity, 1.0, animation::DEFAULT_EFFECTS);
             }
-            self.wake_cursor();
+            self.reset_cursor_blink();
         }
 
         pub fn hide(&self) {
             self.shown.set(false);
-            self.waiting.set(false);
+            self.entrance_pending.set(false);
             self.stop_blinking();
-            self.go(&self.place, 0.0, anim::LEAVING);
-            self.go(&self.alpha, 0.0, anim::LEAVING);
+            self.animate(&self.position, 0.0, animation::LEAVING);
+            self.animate(&self.opacity, 0.0, animation::LEAVING);
         }
 
-        // ---- colours ----
+        // --- Theme ---
 
-        fn theme_now(&self, now: i64) -> Theme {
-            Theme::mix(&self.old_theme.get(), &self.theme.get(), self.fade.get().at(now))
+        fn current_theme(&self, now: i64) -> Theme {
+            Theme::blend(&self.previous_theme.get(), &self.theme.get(), self.theme_transition.get().value_at(now))
         }
 
         pub fn set_theme(&self, theme: Theme) {
@@ -879,13 +969,13 @@ mod imp {
                 return;
             }
             self.transcript.set_theme(theme);
-            self.old_theme.set(self.theme_now(glib::monotonic_time()));
+            self.previous_theme.set(self.current_theme(glib::monotonic_time()));
             self.theme.set(theme);
-            self.fade.set(Anim::new(0.0));
+            self.theme_transition.set(AnimatedValue::new(0.0));
             if self.shown.get() {
-                self.go(&self.fade, 1.0, anim::THEME);
+                self.animate(&self.theme_transition, 1.0, animation::THEME);
             } else {
-                self.fade.set(Anim::new(1.0));
+                self.theme_transition.set(AnimatedValue::new(1.0));
             }
         }
     }
@@ -902,17 +992,17 @@ impl Card {
         glib::Object::new()
     }
 
-    pub fn on_gone(&self, f: impl Fn() + 'static) {
-        let _ = self.imp().on_gone.set(Box::new(f));
+    pub fn connect_hidden(&self, f: impl Fn() + 'static) {
+        let _ = self.imp().on_hidden.set(Box::new(f));
     }
 
     pub fn is_shown(&self) -> bool {
         self.imp().shown.get()
     }
 
-    /// `fresh`: the surface is only now being made.
-    pub fn show_card(&self, fresh: bool) {
-        self.imp().show(fresh);
+    /// `newly_mapped` delays the animation until the surface has its first frame.
+    pub fn show_card(&self, newly_mapped: bool) {
+        self.imp().show(newly_mapped);
         self.imp().text.grab_focus();
     }
 
@@ -933,19 +1023,19 @@ impl Card {
         self.imp().set_mode(Mode::Ask);
     }
 
-    /// The text or the prefix changed.
-    pub fn on_edit(&self, f: impl Fn() + 'static) {
-        let _ = self.imp().on_edit.set(Box::new(f));
+    /// Called when the text or the mode changes.
+    pub fn connect_input_changed(&self, f: impl Fn() + 'static) {
+        let _ = self.imp().on_input_changed.set(Box::new(f));
     }
 
-    /// A row was clicked.
-    pub fn on_pick(&self, f: impl Fn() + 'static) {
-        let _ = self.imp().on_pick.set(Box::new(f));
+    /// Called when a suggestion is clicked.
+    pub fn connect_row_activated(&self, f: impl Fn() + 'static) {
+        let _ = self.imp().on_row_activated.set(Box::new(f));
     }
 
     pub fn set_input(&self, mode: Mode, text: &str) {
         let me = self.imp();
-        // The mode first: otherwise text that starts with a prefix character would be read as one.
+        // Set the mode first, otherwise a leading prefix character in `text` would be interpreted.
         if mode != Mode::Ask {
             me.set_mode(mode);
         }
@@ -958,25 +1048,25 @@ impl Card {
         self.imp().set_rows(rows);
     }
 
-    pub fn picked(&self) -> Option<Row> {
+    pub fn selected_row(&self) -> Option<Row> {
         let me = self.imp();
-        me.listing.get().then(|| me.rows.borrow().get(me.picked.get()).cloned()).flatten()
+        me.list_open.get().then(|| me.rows.borrow().get(me.selected.get()).cloned()).flatten()
     }
 
-    pub fn pick_by(&self, by: i32) {
-        self.imp().pick_by(by);
+    pub fn move_selection(&self, by: i32) {
+        self.imp().move_selection(by);
     }
 
-    pub fn is_listing(&self) -> bool {
-        self.imp().listing.get()
+    pub fn is_list_open(&self) -> bool {
+        self.imp().list_open.get()
     }
 
-    pub fn set_ghost(&self, ghost: String) {
-        self.imp().set_ghost(ghost);
+    pub fn set_completion(&self, ghost: String) {
+        self.imp().set_completion(ghost);
     }
 
-    pub fn say(&self, note: &str) {
-        self.imp().say(note);
+    pub fn show_notice(&self, note: &str) {
+        self.imp().show_notice(note);
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -988,15 +1078,15 @@ impl Card {
         self.queue_draw();
     }
 
-    /// Sizes may have changed.
-    pub fn restyle(&self) {
+    /// Applies changed sizes from the configuration.
+    pub fn apply_config(&self) {
         let me = self.imp();
-        me.scroll.set_max_content_height(me.layout(INPUT_MAX).pixel_size().1);
+        me.scroll.set_max_content_height(me.layout(MAX_INPUT_LINES).pixel_size().1);
         self.queue_resize();
         self.refresh_input_region();
     }
 
-    pub fn typed(&self) -> (Mode, String) {
+    pub fn input(&self) -> (Mode, String) {
         let buffer = self.imp().text.buffer();
         (self.imp().mode.get(), buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).into())
     }
@@ -1009,23 +1099,23 @@ impl Card {
         !self.imp().collapsed.get() && !self.transcript().is_empty()
     }
 
-    /// Call after changing the transcript. A new question also opens the card and scrolls to the end.
+    /// Must be called after changing the transcript. A new question also expands the card and scrolls to the end.
     pub fn content_changed(&self, new_question: bool) {
         if new_question {
             self.imp().collapsed.set(false);
-            self.imp().follow.set(true);
+            self.imp().follow_output.set(true);
         }
         self.imp().content_changed();
     }
 
-    /// Back to a single line, keeping the conversation.
+    /// Collapses the card to a single line, keeping the conversation.
     pub fn collapse(&self) {
         self.imp().collapsed.set(true);
         self.imp().content_changed();
     }
 
-    pub fn page(&self, pages: f64) {
-        self.imp().page(pages);
+    pub fn scroll_pages(&self, pages: f64) {
+        self.imp().scroll_pages(pages);
     }
 
     pub fn flash(&self) {
@@ -1042,12 +1132,12 @@ impl Card {
         self.imp().text.buffer().has_selection()
     }
 
-    pub fn has_prefix(&self) -> bool {
+    pub fn has_mode(&self) -> bool {
         self.imp().mode.get() != Mode::Ask
     }
 
-    /// Backspace at the very start takes the prefix away. Returns false if there was nothing to do.
-    pub fn drop_prefix(&self) -> bool {
+    /// Leaves the current mode if the cursor is at the start of the input. Returns whether it did.
+    pub fn leave_mode(&self) -> bool {
         let me = self.imp();
         let buffer = me.text.buffer();
         if me.mode.get() == Mode::Ask || buffer.cursor_position() != 0 || buffer.has_selection() {
@@ -1058,7 +1148,7 @@ impl Card {
     }
 }
 
-/// Styles for the parts GTK draws itself.
+/// Styles for the parts drawn by GTK.
 pub fn css(t: &Theme) -> String {
     format!(
         "window.quip, window.quip scrolledwindow, window.quip viewport, window.quip textview, window.quip textview text {{
@@ -1087,7 +1177,7 @@ pub fn css(t: &Theme) -> String {
         size = font_size(),
         small = small_size(),
         text = t.text,
-        quiet = t.quiet,
+        quiet = t.muted,
         accent = t.accent,
         inner = t.inner,
         selected = t.selected,

@@ -2,7 +2,7 @@
 
 A tiny AI bar for Hyprland. Press a key, type one line, press Enter. Quip answers right there, opens the right page, or runs a command, then gets out of the way.
 
-![An answer, the command search and the built-in help](assets/screenshot.png)
+![A conversation, the built-in help, and a translation with a shell command](assets/screenshot.png)
 
 - **Quick.** The window waits hidden, uses no CPU while it does, and accepts typing as soon as it opens.
 - **Answers and actions.** "Why is the sky blue?" gets an answer. "Find me a video about brake pads" opens the search in your browser.
@@ -14,11 +14,11 @@ Written in Rust with GTK 4 and gtk4-layer-shell.
 
 ## Will it run on my system?
 
-Quip was built for one laptop running CachyOS (Arch), Hyprland 0.57 and the [Caelestia](https://github.com/caelestia-dots/shell) shell. **That is the only setup it has been tested on.**
+Quip is developed and tested on Arch-based Linux (CachyOS) with Hyprland 0.57 and the [Caelestia](https://github.com/caelestia-dots/shell) shell. **Other setups are untested.**
 
 | System | What to expect |
 |---|---|
-| Arch-based, Hyprland, Caelestia | Everything except [a few personal commands](#personal-commands) |
+| Arch-based, Hyprland, Caelestia | Fully supported |
 | Arch-based, Hyprland, no Caelestia | Bar, answers, searches, calculator and shell should work. Colours stay at the built-in dark theme, and the commands marked *Caelestia* below fail with a message |
 | Other distributions with Hyprland | Should work if the versions below are met. Untested |
 | Sway, KDE Plasma and other Wayland desktops with layer shell | May work. Untested. Closing on an outside click relies on Hyprland |
@@ -103,7 +103,7 @@ Type `help` and press Enter for a short guide. The first character decides what 
 | Start with | What it does | Example |
 |---|---|---|
 | nothing | Ask, open a page, change a setting | `convert this recipe to grams: 2 cups flour` |
-| `/` | Control the laptop, or start an app | `/vol 40`, `/firefox` |
+| `/` | Control the computer, or start an app | `/vol 40`, `/firefox` |
 | `?` | Search the web, optionally with an engine | `?yt cats` |
 | `=` | Calculate and convert, Enter copies | `=80 usd to pln` |
 | `$` | Run a shell command in your home folder, for at most 30 s | `$ df -h` |
@@ -133,7 +133,7 @@ Type `help` and press Enter for a short guide. The first character decides what 
 | `:history [word]` | Earlier questions |
 | `:config`, `:reload`, `:quit` | Settings, reload them, stop Quip |
 
-### Laptop commands
+### System commands
 
 | Command | Needs |
 |---|---|
@@ -147,9 +147,7 @@ Type `help` and press Enter for a short guide. The first character decides what 
 
 `/reboot`, `/shutdown`, `/logout` and `/kill` ask for a second Enter.
 
-#### Personal commands
-
-`/awake`, `/touch`, `/phone`, `/ring`, `/send`, `/battery` and `/claude` call scripts or a Hyprland setup from the author's own laptop. They won't work elsewhere. You can add your own commands instead, see below.
+You can add your own, see [Custom commands](#custom-commands).
 
 ## Settings
 
@@ -159,20 +157,44 @@ Ask Quip to change them, or type `:config` to open `~/.config/quip/config.toml`.
 |---|---|---|
 | `search` | `"g"` | Default search engine for `?` |
 | `model`, `deep_model` | `"haiku"`, `"sonnet"` | Models for normal answers and `:deep` |
+| `language` | `"English"` | Your language, which `:tr` translates into |
 | `keep_chat` | `false` | Keep the conversation for ten minutes after closing |
 | `width`, `margin` | `460`, `26` | Size and distance to the screen edges, in pixels |
 | `font_size` | `13` | |
 | `max_height` | `60` | How much of the screen the card may fill, in percent |
 
+Colours come from Caelestia's current scheme and follow it live.
+
+### Search engines
+
 ```toml
 [engines]
 mdn = "https://developer.mozilla.org/en-US/search?q=%s"   # ?mdn flexbox
-
-[commands]
-notes = ["code", "/home/you/notes"]                       # /notes
 ```
 
-Colours come from Caelestia's current scheme and follow it live.
+### Custom commands
+
+```toml
+[commands]
+notes = ["code", "~/notes"]   # /notes
+
+# /lamp, /lamp on, /lamp off
+lamp = { run = ["~/bin/lamp", "%s"], help = "Desk lamp", options = ["on", "off"], default = "toggle" }
+```
+
+The short form starts a program and hides the bar. The long form shows the result and has these fields:
+
+| Field | |
+|---|---|
+| `run` | The program and its arguments. `%s` is replaced by what is typed after the name |
+| `help` | Description in the suggestion list |
+| `options` | Accepted arguments |
+| `default` | Used for `%s` when nothing is typed. Without it, the argument is required |
+| `status` | A command that prints the new state, shown as the result. `1` and `0` are shown as on and off |
+| `error` | Message to show if it fails |
+| `hide` | `true` hides the bar instead of showing the result |
+
+Commands are started directly, not through a shell. For security, the AI can't add or change them.
 
 ## Privacy and safety
 
@@ -200,9 +222,27 @@ rm -r ~/.config/quip ~/.local/state/quip
 ## Development
 
 ```sh
-cargo build --profile quick     # faster builds while working on it
+cargo build --profile quick                   # fast incremental build
 cargo test
-quip-daemon --print-prompt      # everything the assistant is told
+cargo fmt && cargo clippy --all-targets
+target/quick/quip-daemon --print-prompt       # the assistant's full system prompt
+QUIP_TRACE=1 target/quick/quip-daemon --show  # log frame timings
 ```
 
-`src/main.rs` is the client, `src/daemon/` the window. The commands are one table in `src/daemon/commands.rs`, and the suggestions, the help and the assistant's knowledge are all made from it.
+Only one daemon can run at a time, so stop an installed one first with `quip quit`.
+
+| Path | |
+|---|---|
+| `src/main.rs`, `src/ipc.rs` | The `quip` client and its socket connection to the daemon |
+| `src/daemon/app.rs` | Window, application state and events |
+| `src/daemon/app/actions.rs` | What happens when input is submitted |
+| `src/daemon/card.rs`, `transcript.rs`, `animation.rs` | Drawing and animation |
+| `src/daemon/commands.rs` | The command table and suggestions |
+| `src/daemon/system.rs` | What each `/` command runs |
+| `src/daemon/assistant.rs` | The Claude Code process |
+| `src/daemon/config.rs` | Settings |
+| `assistant/system-prompt.txt` | The assistant's base prompt. `help.rs` adds the commands and settings |
+
+**Adding a command:** add a row to `COMMANDS` in `commands.rs` and its action in `system.rs` (`/`) or `app/actions.rs` (`:`). Suggestions, help and the assistant's knowledge are generated from the table.
+
+**Security rules to keep:** never pass user input or assistant output to a shell (except `$`, which is typed by the user), validate every action the assistant requests, and set `allow_actions` to `false` for prompts that contain untrusted text.

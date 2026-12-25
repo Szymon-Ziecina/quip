@@ -1,30 +1,32 @@
-mod anim;
+//! The daemon: owns the window and talks to the assistant.
+
+mod animation;
 mod app;
 mod assistant;
 mod calc;
 mod card;
 mod commands;
 mod config;
-mod grab;
+mod focus_grab;
+mod fuzzy;
+mod help;
 mod history;
 #[path = "../ipc.rs"]
 mod ipc;
-mod laptop;
-mod lines;
-mod manual;
+mod line_reader;
 mod markdown;
-mod matching;
-mod prefix;
+mod mode;
 mod shell;
+mod system;
 mod theme;
 mod transcript;
 mod web;
 
 fn main() {
-    // To read, or try out, what the assistant is told.
+    // Lets developers inspect the generated system prompt.
     if std::env::args().any(|a| a == "--print-prompt") {
         let _ = config::load();
-        println!("{}", manual::system_prompt());
+        println!("{}", help::system_prompt());
         return;
     }
     app::run(std::env::args().any(|a| a == "--show"));

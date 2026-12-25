@@ -1,5 +1,6 @@
-//! The little Markdown an answer may use: bold, italics, code, short lists and links.
-//! Everything is kept as ranges of the source, so each piece can fade in no matter how it is styled.
+//! A minimal Markdown parser: bold, italics, code, lists and links.
+//!
+//! Results are ranges of the source text, so that chunks can fade in independently of their styling.
 use crate::web::is_web_address;
 use std::ops::Range;
 
@@ -25,7 +26,9 @@ fn list_marker(line: &str) -> Option<(String, usize, usize)> {
     let indent = line.len() - body.len();
     let len = body.find(' ')?;
     let mark = &body[..len];
-    let number = mark.strip_suffix(['.', ')']).is_some_and(|n| !n.is_empty() && n.len() < 4 && n.bytes().all(|b| b.is_ascii_digit()));
+    let number = mark
+        .strip_suffix(['.', ')'])
+        .is_some_and(|n| !n.is_empty() && n.len() < 4 && n.bytes().all(|b| b.is_ascii_digit()));
     if !number && !matches!(mark, "-" | "*" | "+" | "•") {
         return None;
     }
@@ -37,7 +40,7 @@ pub fn blocks(src: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     let mut at = 0;
     let mut code = false;
-    let mut joined = false; // does this line continue the block above?
+    let mut joined = false; // whether this line continues the previous block
     for full in src.split_inclusive('\n') {
         let line = full.trim_end_matches(['\n', '\r']);
         let (start, end) = (at, at + line.len());
@@ -67,14 +70,14 @@ pub fn blocks(src: &str) -> Vec<Block> {
     out
 }
 
-/// Styled runs of `src[range]`. While streaming, an unfinished `**bold` already counts as bold, so it doesn't jump.
+/// Parses the styled runs of `src[range]`. While streaming, unclosed styles are applied already, to avoid flicker.
 pub fn inline(src: &str, range: Range<usize>, streaming: bool) -> Vec<Run> {
     let end = range.end;
     let mut runs = Vec::new();
     let (mut bold, mut italic) = (false, false);
     let mut i = range.start;
     let mut from = i;
-    // "# Heading" is only a bold line here.
+    // Headings are rendered as bold text.
     let hashes = src[i..end].bytes().take_while(|b| *b == b'#').count();
     let heading = (1..=6).contains(&hashes) && src[i + hashes..end].starts_with(' ');
     if heading {
@@ -90,7 +93,7 @@ pub fn inline(src: &str, range: Range<usize>, streaming: bool) -> Vec<Run> {
         let rest = &src[i..end];
         let before = src[range.start..i].chars().next_back();
         let c = rest.chars().next().unwrap();
-        // How much is markup (skip), and what it switches.
+        // The length of the markup to skip, and the style it toggles.
         if c == '\\' && rest[1..].starts_with(|c: char| c.is_ascii_punctuation()) {
             flush(&mut runs, from..i, bold, italic);
             from = i + 1;
@@ -110,8 +113,7 @@ pub fn inline(src: &str, range: Range<usize>, streaming: bool) -> Vec<Run> {
                 continue;
             }
         }
-        if rest.starts_with("**") {
-            let after = &rest[2..];
+        if let Some(after) = rest.strip_prefix("**") {
             let opens = !after.starts_with(char::is_whitespace) && (after.contains("**") || streaming);
             if bold || opens {
                 flush(&mut runs, from..i, bold, italic);
@@ -152,7 +154,9 @@ pub fn inline(src: &str, range: Range<usize>, streaming: bool) -> Vec<Run> {
             continue;
         }
         if c == 'h' && !before.is_some_and(char::is_alphanumeric) {
-            let len = rest.find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | ']' | '"' | '*' | '`')).unwrap_or(rest.len());
+            let len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | ']' | '"' | '*' | '`'))
+                .unwrap_or(rest.len());
             let url = rest[..len].trim_end_matches(['.', ',', ';', ':', '!', '?']);
             if is_web_address(url) {
                 flush(&mut runs, from..i, bold, italic);
@@ -172,7 +176,7 @@ pub fn inline(src: &str, range: Range<usize>, streaming: bool) -> Vec<Run> {
 mod tests {
     use super::*;
 
-    /// Text with styles spelled out: b[..] i[..] c[..] l[..]
+    /// Renders styles as text for assertions: b[..] i[..] c[..] l[..]
     fn show(src: &str, streaming: bool) -> String {
         inline(src, 0..src.len(), streaming)
             .iter()

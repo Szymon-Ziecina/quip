@@ -1,11 +1,11 @@
-//! What the first character means.
+//! Input modes, selected by the first character.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
     Ask,
-    Laptop,
-    Quip,
+    System,
+    Control,
     Search,
     Calc,
     Shell,
@@ -14,8 +14,8 @@ pub enum Mode {
 impl Mode {
     pub fn from_prefix(c: char) -> Option<Self> {
         Some(match c {
-            '/' => Self::Laptop,
-            ':' => Self::Quip,
+            '/' => Self::System,
+            ':' => Self::Control,
             '?' => Self::Search,
             '=' => Self::Calc,
             '$' => Self::Shell,
@@ -23,7 +23,7 @@ impl Mode {
         })
     }
 
-    /// A stored line, such as `/vol 40`, back into prompt and text.
+    /// Splits a line such as `/vol 40` into its mode and text.
     pub fn split(line: &str) -> (Self, &str) {
         match line.chars().next().and_then(Self::from_prefix) {
             Some(mode) => (mode, &line[1..]),
@@ -31,28 +31,29 @@ impl Mode {
         }
     }
 
+    /// The inverse of [`Mode::split`].
     pub fn join(self, text: &str) -> String {
-        if self == Self::Ask { text.into() } else { format!("{}{text}", self.sign()) }
+        if self == Self::Ask { text.into() } else { format!("{}{text}", self.symbol()) }
     }
 
-    /// Quiet text in the empty input.
+    /// Placeholder text of the empty input.
     pub fn hint(self) -> &'static str {
         match self {
             Self::Ask => "Ask anything",
-            Self::Laptop => "Do something on the laptop",
-            Self::Quip => "Quip and the conversation",
+            Self::System => "Do something on the computer",
+            Self::Control => "Quip and the conversation",
             Self::Search => "Search the web",
             Self::Calc => "Calculate",
             Self::Shell => "Run in the shell",
         }
     }
 
-    /// The sign shown in front of the input.
-    pub fn sign(self) -> &'static str {
+    /// The prompt symbol shown before the input.
+    pub fn symbol(self) -> &'static str {
         match self {
             Self::Ask => "❯",
-            Self::Laptop => "/",
-            Self::Quip => ":",
+            Self::System => "/",
+            Self::Control => ":",
             Self::Search => "?",
             Self::Calc => "=",
             Self::Shell => "$",
@@ -67,7 +68,7 @@ mod tests {
     #[test]
     fn every_prefix_becomes_its_own_sign() {
         for c in ['/', ':', '?', '=', '$'] {
-            assert_eq!(Mode::from_prefix(c).unwrap().sign(), c.to_string());
+            assert_eq!(Mode::from_prefix(c).unwrap().symbol(), c.to_string());
         }
         for c in ['a', '\\', ' ', '❯', '>'] {
             assert!(Mode::from_prefix(c).is_none());
