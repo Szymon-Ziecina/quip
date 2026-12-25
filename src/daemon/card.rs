@@ -733,7 +733,8 @@ mod imp {
 
         fn go(&self, value: &Cell<Anim>, to: f64, curve: anim::Curve) {
             let mut a = value.get();
-            if self.motion() {
+            // Off the screen there is nothing to animate.
+            if self.motion() && self.obj().is_mapped() {
                 // The frame clock stands still between animations, so start from the real time.
                 a.go(to, curve, glib::monotonic_time().max(self.now()));
             } else {
@@ -763,6 +764,10 @@ mod imp {
         fn tick(&self) {
             let obj = self.obj();
             obj.queue_draw();
+            // While hidden only a new opening may start the frames.
+            if !obj.is_mapped() && !self.waiting.get() {
+                return;
+            }
             if self.ticking.replace(true) {
                 return;
             }
