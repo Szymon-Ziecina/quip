@@ -7,7 +7,7 @@ A tiny AI bar for Hyprland. Press a key, type one line, press Enter. Quip answer
 - **Quick.** The window waits hidden, uses no CPU while it does, and accepts typing as soon as it opens.
 - **Answers and actions.** "Why is the sky blue?" gets an answer. "Find me a video about brake pads" opens the search in your browser.
 - **Commands with suggestions.** Volume, screenshots, apps, web searches, a calculator and a shell, with typo-tolerant completion.
-- **Adjusts itself.** Ask it to "make the bar wider" or "use duckduckgo".
+- **Adjusts itself.** Ask it to "make the bar wider", "use duckduckgo" or "open with ctrl alt q".
 - **Your choice of AI.** Claude Code with your existing login, your own API key (Claude, OpenAI and compatible services), or a local AI such as Ollama.
 
 Written in Rust with GTK 4 and gtk4-layer-shell.
@@ -55,7 +55,7 @@ This rules out the ready-made download on Ubuntu 24.04, Debian 12 and older: the
 On Arch:
 
 ```sh
-sudo pacman -S --needed gtk4 gtk4-layer-shell libqalculate xdg-utils ttf-jetbrains-mono-nerd
+sudo pacman -S --needed gtk4 gtk4-layer-shell curl libqalculate xdg-utils ttf-jetbrains-mono-nerd
 ```
 
 ### 2. Quip
@@ -79,6 +79,8 @@ install -Dm755 -t ~/.local/bin target/release/quip target/release/quip-daemon
 
 Keep the two programs in the same folder: `quip` is the small one your key runs, and it starts `quip-daemon`, which is the window.
 
+**Updating:** install the new version the same way, then run `~/.local/bin/quip quit` and `~/.local/bin/quip show`. Coming from 0.1, you can remove your own line that binds Super + Space.
+
 ### 3. Start at login
 
 Hyprland with a Lua config:
@@ -97,7 +99,7 @@ To start it right away, run `~/.local/bin/quip daemon &` once in a terminal.
 
 ### 4. The key
 
-**Super + Space** opens and closes the bar. Quip registers it with Hyprland by itself, so there is nothing to set up. (Tested with a Lua config only. If the key does nothing with `hyprland.conf`, bind it yourself as below.) If that combination already does something else, Quip leaves it alone and you choose another.
+**Super + Space** opens and closes the bar. Quip registers it with Hyprland by itself, so there is nothing to set up. If that combination already does something else, Quip leaves it alone and you choose another.
 
 To change it, ask Quip ("open with ctrl alt q"), or edit the settings:
 
@@ -106,6 +108,8 @@ key = "CTRL + ALT + Q"
 ```
 
 It takes `SUPER`, `CTRL`, `ALT` and `SHIFT` with a key, or a single special key such as `F12` or `XF86Assistant`. Set it to `"none"` to bind a key yourself, which is also the way on other desktops: make it run `~/.local/bin/quip toggle`.
+
+This is tested with a Lua config only. If the key does nothing with `hyprland.conf`, bind it yourself.
 
 ### Choose the AI
 
@@ -131,6 +135,8 @@ url = "https://openrouter.ai/api/v1"
 [local]
 url = "http://localhost:1234/v1"   # LM Studio
 ```
+
+**Tested so far:** `claude` is in daily use. The other three were tested against a stand-in server or for their error messages, not yet with a real account or model. Reports are welcome.
 
 `:web` needs Claude, through either `claude` or `anthropic`.
 
