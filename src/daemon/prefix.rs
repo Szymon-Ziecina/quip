@@ -14,7 +14,7 @@ pub enum Mode {
 impl Mode {
     pub fn from_prefix(c: char) -> Option<Self> {
         Some(match c {
-            '>' => Self::Laptop,
+            '/' => Self::Laptop,
             ':' => Self::Quip,
             '?' => Self::Search,
             '=' => Self::Calc,
@@ -27,7 +27,7 @@ impl Mode {
     pub fn hint(self) -> &'static str {
         match self {
             Self::Ask => "Ask anything",
-            Self::Laptop => "Do something",
+            Self::Laptop => "Do something on the laptop",
             Self::Quip => "Quip",
             Self::Search => "Search the web",
             Self::Calc => "Calculate",
@@ -39,7 +39,7 @@ impl Mode {
     pub fn sign(self) -> &'static str {
         match self {
             Self::Ask => "❯",
-            Self::Laptop => ">",
+            Self::Laptop => "/",
             Self::Quip => ":",
             Self::Search => "?",
             Self::Calc => "=",
@@ -54,10 +54,10 @@ mod tests {
 
     #[test]
     fn every_prefix_becomes_its_own_sign() {
-        for c in ['>', ':', '?', '=', '$'] {
+        for c in ['/', ':', '?', '=', '$'] {
             assert_eq!(Mode::from_prefix(c).unwrap().sign(), c.to_string());
         }
-        for c in ['a', '\\', ' ', '❯'] {
+        for c in ['a', '\\', ' ', '❯', '>'] {
             assert!(Mode::from_prefix(c).is_none());
         }
     }

@@ -4,6 +4,7 @@
 use crate::anim::{self, Anim};
 use crate::prefix::Mode;
 use crate::theme::Theme;
+use crate::transcript::Transcript;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, graphene, gsk, pango};
@@ -34,6 +35,17 @@ mod imp {
     pub struct Card {
         pub scroll: gtk4::ScrolledWindow,
         pub text: gtk4::TextView,
+        pub transcript: Transcript,
+        pub view: gtk4::ScrolledWindow,
+        /// Height of the part above the input.
+        content: Cell<Anim>,
+        /// The last height that wasn't zero, for the way down.
+        full: Cell<f64>,
+        scroll_to: Cell<Anim>,
+        /// Keep the newest line in sight, until the person scrolls up.
+        pub follow: Cell<bool>,
+        pub collapsed: Cell<bool>,
+        flash: Cell<Anim>,
         pub mode: Cell<Mode>,
         old_mode: Cell<Mode>,
         sign: Cell<Anim>,
@@ -62,6 +74,14 @@ mod imp {
             Self {
                 scroll: gtk4::ScrolledWindow::new(),
                 text: gtk4::TextView::new(),
+                transcript: Transcript::new(),
+                view: gtk4::ScrolledWindow::new(),
+                content: Cell::new(Anim::new(0.0)),
+                full: Cell::new(0.0),
+                scroll_to: Cell::new(Anim::new(0.0)),
+                follow: Cell::new(true),
+                collapsed: Cell::new(false),
+                flash: Cell::new(Anim::new(0.0)),
                 mode: Cell::default(),
                 old_mode: Cell::default(),
                 sign: Cell::new(Anim::new(1.0)),
@@ -102,14 +122,45 @@ mod imp {
             self.scroll.set_propagate_natural_height(true);
             self.scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::External);
             self.scroll.set_max_content_height(self.layout(INPUT_MAX).pixel_size().1);
+            self.view.set_child(Some(&self.transcript.root));
+            self.view.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::External);
+            self.view.set_parent(&*obj);
             self.scroll.set_parent(&*obj);
 
+            let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            wheel.connect_scroll(glib::clone!(#[weak] obj, #[upgrade_or] glib::Propagation::Proceed, move |_, _, dy| {
+                let me = obj.imp();
+                let adj = me.view.vadjustment();
+                me.scroll_to.set(Anim::new(adj.value()));
+                me.follow.set(dy > 0.0 && adj.value() + adj.page_size() >= adj.upper() - 40.0);
+                glib::Propagation::Proceed
+            }));
+            self.view.add_controller(wheel);
+            self.view.vadjustment().connect_value_changed(glib::clone!(#[weak] obj, move |_| obj.queue_draw()));
+
             let buffer = self.text.buffer();
+            // A prefix never enters the text, it becomes the prompt.
+            buffer.connect_insert_text(glib::clone!(#[weak] obj, move |buffer, at, text| {
+                let me = obj.imp();
+                if at.offset() == 0
+                    && me.mode.get() == Mode::Ask
+                    && let Some(first) = text.chars().next()
+                    && let Some(mode) = Mode::from_prefix(first)
+                {
+                    buffer.stop_signal_emission_by_name("insert-text");
+                    me.set_mode(mode);
+                    if text.len() > 1 {
+                        buffer.insert(at, &text[1..]);
+                    }
+                }
+            }));
             buffer.connect_changed(glib::clone!(#[weak] obj, move |b| obj.imp().edited(b)));
             buffer.connect_cursor_position_notify(glib::clone!(#[weak] obj, move |_| obj.imp().wake_cursor()));
         }
 
         fn dispose(&self) {
+            self.view.unparent();
             self.scroll.unparent();
         }
     }
@@ -129,9 +180,32 @@ mod imp {
             let line = self.line_height();
             let pad = (BAR - line) as f64 / 2.0;
             let wanted = (tall.max(line) as f64 + pad * 2.0).max(BAR as f64);
-            if wanted != self.bar.get().target() {
+            let content = if self.collapsed.get() || self.transcript.is_empty() {
+                0.0
+            } else {
+                let (_, full, _, _) = self.transcript.root.measure(gtk4::Orientation::Vertical, WIDTH);
+                (full as f64).min(self.max_height() as f64 - wanted)
+            };
+            if wanted != self.bar.get().target() || content != self.content.get().target() {
                 self.go(&self.bar, wanted, anim::DEFAULT_SPATIAL);
-                self.update_input_region(w, h, wanted);
+                self.go(&self.content, content, anim::DEFAULT_SPATIAL);
+                self.update_input_region(w, h, wanted + content);
+            }
+            if content > 0.0 {
+                self.full.set(content);
+            }
+            let visible = content > 0.0 || self.content.get().moving();
+            self.view.set_child_visible(visible);
+            if visible {
+                // Hung from the top edge of the card, at its final height: text never jumps while the card grows.
+                let top = (h - MARGIN) as f64 - self.bar.get().at(now) - self.content.get().at(now);
+                let at = graphene::Point::new((w - MARGIN - WIDTH) as f32, top as f32);
+                self.view.allocate(WIDTH, self.full.get() as i32, -1, Some(gsk::Transform::new().translate(&at)));
+                let adj = self.view.vadjustment();
+                let end = (adj.upper() - adj.page_size()).max(0.0);
+                if self.follow.get() && self.scroll_to.get().target() != end {
+                    self.go_from(&self.scroll_to, adj.value(), end, anim::DEFAULT_EFFECTS);
+                }
             }
             let top = (h - MARGIN) as f64 - self.bar.get().at(now) + pad;
             let at = graphene::Point::new((w - MARGIN - WIDTH + TEXT_X) as f32, top as f32);
@@ -159,7 +233,8 @@ mod imp {
             let (w, h) = (obj.width() as f32, obj.height() as f32);
             let bar = self.bar.get().at(now) as f32;
             let (left, bottom) = (w - (MARGIN + WIDTH) as f32, h - MARGIN as f32);
-            let rect = graphene::Rect::new(left, bottom - bar, WIDTH as f32, bar);
+            let tall = bar + (self.content.get().at(now) as f32).max(0.0);
+            let rect = graphene::Rect::new(left, bottom - tall, WIDTH as f32, tall);
 
             snap.save();
             snap.push_opacity(alpha);
@@ -172,10 +247,17 @@ mod imp {
 
             snap.push_rounded_clip(&gsk::RoundedRect::from_rect(rect, RADIUS));
             snap.append_color(&theme.card, &rect);
+            if tall > bar && self.view.is_child_visible() {
+                self.draw_content(snap, &theme, graphene::Rect::new(left, bottom - tall, WIDTH as f32, tall - bar));
+            }
             let line = self.line_height() as f32;
             let first = bottom - bar + (BAR as f32 - line) / 2.0;
             self.draw_sign(snap, &theme, left + SIGN_X as f32, first, now);
             self.draw_input(snap, &theme, left + TEXT_X as f32, first, now);
+            let flash = self.flash.get().at(now) as f32;
+            if flash > 0.0 {
+                snap.append_color(&theme.accent.with_alpha(flash), &rect);
+            }
             snap.pop();
 
             snap.pop();
@@ -184,6 +266,29 @@ mod imp {
     }
 
     impl Card {
+        fn draw_content(&self, snap: &gtk4::Snapshot, theme: &Theme, area: graphene::Rect) {
+            snap.push_clip(&area);
+            self.obj().snapshot_child(&self.view, snap);
+            // Text that continues beyond an edge melts into it.
+            let adj = self.view.vadjustment();
+            let above = adj.value();
+            let below = adj.upper() - adj.page_size() - adj.value();
+            for (hidden, y, inwards) in [(above, area.y(), 1.0f32), (below, area.y() + area.height(), -1.0)] {
+                let strength = (hidden / 24.0).clamp(0.0, 1.0) as f32;
+                if strength > 0.0 {
+                    let edge = graphene::Point::new(area.x(), y);
+                    let inner = graphene::Point::new(area.x(), y + 22.0 * inwards);
+                    let band = graphene::Rect::new(area.x(), y.min(inner.y()), area.width(), 22.0);
+                    let stops = [
+                        gsk::ColorStop::new(0.0, theme.card.with_alpha(strength)),
+                        gsk::ColorStop::new(1.0, theme.card.with_alpha(0.0)),
+                    ];
+                    snap.append_linear_gradient(&band, &edge, &inner, &stops);
+                }
+            }
+            snap.pop();
+        }
+
         fn draw_sign(&self, snap: &gtk4::Snapshot, theme: &Theme, x: f32, y: f32, now: i64) {
             let t = self.sign.get().at(now) as f32;
             let sign = |mode: Mode, alpha: f32, dy: f32| {
@@ -290,23 +395,13 @@ mod imp {
 
         pub fn refresh_input_region(&self) {
             let obj = self.obj();
-            self.update_input_region(obj.width(), obj.height(), self.bar.get().target());
+            let height = self.bar.get().target() + self.content.get().target();
+            self.update_input_region(obj.width(), obj.height(), height);
         }
 
         // ---- text ----
 
         fn edited(&self, buffer: &gtk4::TextBuffer) {
-            if self.mode.get() == Mode::Ask {
-                let mut end = buffer.start_iter();
-                let first = end.char();
-                if let Some(mode) = Mode::from_prefix(first) {
-                    end.forward_char();
-                    self.set_mode(mode);
-                    // This emits "changed" again, which takes care of the rest.
-                    buffer.delete(&mut buffer.start_iter(), &mut end);
-                    return;
-                }
-            }
             if buffer.char_count() > 0 {
                 self.hint.set(Anim::new(0.0));
             } else {
@@ -388,10 +483,18 @@ mod imp {
             self.tick();
         }
 
-        fn all(&self) -> [&Cell<Anim>; 9] {
+        /// For values something else may have moved in the meantime.
+        fn go_from(&self, value: &Cell<Anim>, from: f64, to: f64, curve: anim::Curve) {
+            if !value.get().moving() {
+                value.set(Anim::new(from));
+            }
+            self.go(value, to, curve);
+        }
+
+        fn all(&self) -> [&Cell<Anim>; 12] {
             [
                 &self.sign, &self.place, &self.alpha, &self.bar, &self.cursor_x, &self.cursor_y, &self.blink,
-                &self.hint, &self.fade,
+                &self.hint, &self.fade, &self.content, &self.scroll_to, &self.flash,
             ]
         }
 
@@ -408,8 +511,12 @@ mod imp {
                 if me.waiting.replace(false) {
                     me.enter(now);
                 }
-                let resizing = me.bar.get().moving();
-                let mut moving = false;
+                let resizing = me.bar.get().moving() || me.content.get().moving();
+                if me.scroll_to.get().moving() {
+                    me.view.vadjustment().set_value(me.scroll_to.get().at(now));
+                }
+                let mut moving = me.transcript.is_fading();
+                me.transcript.fade(now);
                 for value in me.all() {
                     let mut a = value.get();
                     moving |= a.settle(now);
@@ -430,6 +537,27 @@ mod imp {
                 }
                 glib::ControlFlow::Break
             });
+        }
+
+        /// Something was added above the input.
+        pub fn content_changed(&self) {
+            self.obj().queue_resize();
+            self.tick();
+        }
+
+        /// By part of a page.
+        pub fn page(&self, pages: f64) {
+            let adj = self.view.vadjustment();
+            let end = (adj.upper() - adj.page_size()).max(0.0);
+            let base = if self.scroll_to.get().moving() { self.scroll_to.get().target() } else { adj.value() };
+            let to = (base + pages * adj.page_size()).clamp(0.0, end);
+            self.follow.set(to >= end);
+            self.go_from(&self.scroll_to, adj.value(), to, anim::DEFAULT_SPATIAL);
+        }
+
+        pub fn flash(&self) {
+            self.flash.set(Anim::new(0.28));
+            self.go(&self.flash, 0.0, anim::THEME);
         }
 
         fn enter(&self, now: i64) {
@@ -472,6 +600,7 @@ mod imp {
             if theme == self.theme.get() {
                 return;
             }
+            self.transcript.set_theme(theme);
             self.old_theme.set(self.theme_now(glib::monotonic_time()));
             self.theme.set(theme);
             self.fade.set(Anim::new(0.0));
@@ -526,6 +655,52 @@ impl Card {
         self.imp().set_mode(Mode::Ask);
     }
 
+    pub fn typed(&self) -> (Mode, String) {
+        let buffer = self.imp().text.buffer();
+        (self.imp().mode.get(), buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).into())
+    }
+
+    pub fn transcript(&self) -> &Transcript {
+        &self.imp().transcript
+    }
+
+    pub fn has_content(&self) -> bool {
+        !self.imp().collapsed.get() && !self.transcript().is_empty()
+    }
+
+    /// Call after changing the transcript. A new question also opens the card and scrolls to the end.
+    pub fn content_changed(&self, new_question: bool) {
+        if new_question {
+            self.imp().collapsed.set(false);
+            self.imp().follow.set(true);
+        }
+        self.imp().content_changed();
+    }
+
+    /// Back to a single line, keeping the conversation.
+    pub fn collapse(&self) {
+        self.imp().collapsed.set(true);
+        self.imp().content_changed();
+    }
+
+    pub fn page(&self, pages: f64) {
+        self.imp().page(pages);
+    }
+
+    pub fn flash(&self) {
+        self.imp().flash();
+    }
+
+    pub fn focus_input(&self) {
+        if !self.imp().text.has_focus() {
+            self.imp().text.grab_focus();
+        }
+    }
+
+    pub fn input_has_selection(&self) -> bool {
+        self.imp().text.buffer().has_selection()
+    }
+
     pub fn has_prefix(&self) -> bool {
         self.imp().mode.get() != Mode::Ask
     }
@@ -545,15 +720,34 @@ impl Card {
 /// Styles for the parts GTK draws itself.
 pub fn css(t: &Theme) -> String {
     format!(
-        "window.quip, window.quip scrolledwindow, window.quip textview, window.quip textview text {{
+        "window.quip, window.quip scrolledwindow, window.quip viewport, window.quip textview, window.quip textview text {{
             background: none; box-shadow: none; border: none; outline: none; padding: 0; margin: 0; min-height: 0;
         }}
-        window.quip textview {{
+        window.quip textview, window.quip label {{
             font-family: \"{FONT}\"; font-size: 13px; color: {text}; caret-color: transparent;
             transition: color 400ms cubic-bezier(0.34, 0.80, 0.34, 1);
         }}
-        window.quip textview text selection {{ background-color: alpha({accent}, 0.3); color: {text}; }}",
+        window.quip selection {{ background-color: alpha({accent}, 0.3); color: {text}; }}
+        window.quip .transcript {{ padding: 18px 20px 6px 20px; }}
+        window.quip label.answer, window.quip label.mark {{ line-height: 1.35; }}
+        window.quip label.question {{ color: {quiet}; }}
+        window.quip label.spinner, window.quip label.mark {{ color: {accent}; }}
+        window.quip label.footer {{ font-size: 11px; color: {quiet}; }}
+        window.quip label.footer.error {{ font-size: 13px; color: {error}; }}
+        window.quip link {{ color: {accent}; text-decoration: underline; }}
+        window.quip .code {{ background: {inner}; border-radius: 18px; padding: 12px 12px 12px 14px; }}
+        window.quip .code button {{
+            background: none; border: none; box-shadow: none; outline: none; padding: 4px; margin: -2px;
+            min-width: 0; min-height: 0; border-radius: 99px; transition: background 150ms;
+        }}
+        window.quip .code button:hover {{ background: {selected}; }}
+        window.quip .code button label {{ font-family: \"Material Symbols Rounded\"; font-size: 17px; color: {quiet}; }}
+        window.quip .code button:hover label {{ color: {accent}; }}",
         text = t.text,
+        quiet = t.quiet,
         accent = t.accent,
+        inner = t.inner,
+        selected = t.selected,
+        error = t.error,
     )
 }

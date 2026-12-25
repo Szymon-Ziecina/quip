@@ -1,27 +1,38 @@
 //! The long-running side: owns the window, the socket and the colours.
+use crate::assistant::{self, Assistant, Event};
 use crate::card::{self, Card};
 use crate::grab::Grabber;
 use crate::ipc;
+use crate::lines;
+use crate::prefix::Mode;
 use crate::theme::Theme;
+use crate::web::{self, Visit};
 use glib::ControlFlow;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// A half-typed line is kept this long after hiding.
-const KEEP_DRAFT: Duration = Duration::from_secs(600);
+/// After this long without use the conversation is forgotten, together with a half-typed line.
+const FORGET: Duration = Duration::from_secs(600);
+/// How long the note about an opened page stays.
+const LINGER: Duration = Duration::from_millis(900);
 
 struct App {
     window: gtk4::Window,
     card: Card,
     main: glib::MainLoop,
-    hidden_at: Cell<Instant>,
+    assistant: Rc<Assistant>,
+    asked_at: Cell<Instant>,
+    /// The start of a reply that may turn out to be an action. Not on screen until that is clear.
+    held: RefCell<Option<String>>,
+    stopped: Cell<bool>,
+    forget: RefCell<Option<glib::SourceId>>,
     /// Hyprland's events, followed only while the bar is open.
     events: RefCell<Option<glib::SourceId>>,
     grabber: RefCell<Option<Grabber>>,
@@ -45,10 +56,15 @@ pub fn run(show: bool) {
         eprintln!("quip: no display: {e}");
         std::process::exit(1);
     }
+    // No sound for "nothing left to delete".
+    if let Some(settings) = gtk4::Settings::default() {
+        settings.set_gtk_error_bell(false);
+    }
     let app = App::build();
     app.listen(listener);
     if show { app.show() } else { app.warm_up() }
     app.main.run();
+    app.assistant.end();
     let _ = std::fs::remove_file(ipc::socket_path());
 }
 
@@ -74,11 +90,22 @@ impl App {
         window.set_anchor(Edge::Bottom, true);
         window.set_exclusive_zone(-1); // measure from the screen edge, not from Caelestia's frame
 
-        let app = Rc::new(Self {
+        let app = Rc::new_cyclic(|me: &std::rc::Weak<Self>| Self {
             window,
             card,
             main: glib::MainLoop::new(None, false),
-            hidden_at: Cell::new(Instant::now()),
+            assistant: {
+                let me = me.clone();
+                Assistant::new(move |event| {
+                    if let Some(app) = me.upgrade() {
+                        app.hear(event);
+                    }
+                })
+            },
+            asked_at: Cell::new(Instant::now()),
+            held: RefCell::default(),
+            stopped: Cell::new(false),
+            forget: RefCell::default(),
             events: RefCell::default(),
             grabber: RefCell::new(gdk::Display::default().as_ref().and_then(Grabber::new)),
             trace: std::env::var_os("QUIP_TRACE").is_some(),
@@ -124,22 +151,166 @@ impl App {
         }
     }
 
-    fn key(&self, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+    fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+        self.card.focus_input();
         match key {
-            // One step back at a time: from a prefix to normal chat, then away.
-            gdk::Key::Escape => {
-                let prefixed = self.card.has_prefix();
-                self.card.clear();
-                if !prefixed {
-                    self.hide();
+            gdk::Key::Escape => self.step_back(),
+            gdk::Key::BackSpace if self.card.drop_prefix() => {}
+            gdk::Key::Return | gdk::Key::KP_Enter if !shift => self.enter(),
+            gdk::Key::Page_Up => self.card.page(-0.8),
+            gdk::Key::Page_Down => self.card.page(0.8),
+            gdk::Key::l if ctrl => {
+                self.new_conversation();
+                self.prepare();
+            }
+            gdk::Key::c if ctrl && !self.card.input_has_selection() => {
+                let t = self.card.transcript();
+                if let Some(text) = t.selection().or_else(|| t.last_answer()) {
+                    self.window.clipboard().set_text(&text);
                 }
             }
-            gdk::Key::BackSpace if self.card.drop_prefix() => {}
-            // Nothing to send to yet. Shift + Enter still makes a new line.
-            gdk::Key::Return | gdk::Key::KP_Enter if !mods.contains(gdk::ModifierType::SHIFT_MASK) => {}
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
+    }
+
+    /// Esc, one thing at a time: leave a prefix, stop the answer, back to a single line, away.
+    fn step_back(self: &Rc<Self>) {
+        if self.card.has_prefix() {
+            self.card.clear();
+        } else if self.assistant.is_busy() {
+            self.stopped.set(true);
+            self.assistant.stop();
+        } else if self.card.has_content() {
+            self.card.collapse();
+        } else {
+            self.card.clear();
+            self.hide();
+        }
+    }
+
+    fn enter(self: &Rc<Self>) {
+        let (mode, text) = self.card.typed();
+        let text = text.trim();
+        // One question at a time. What is typed meanwhile stays in the input.
+        if text.is_empty() || self.assistant.is_busy() {
+            return;
+        }
+        match mode {
+            Mode::Ask => {
+                // `\/` asks about something that starts with a prefix.
+                let bare = text.strip_prefix('\\').filter(|t| t.starts_with(|c| Mode::from_prefix(c).is_some()));
+                let question = bare.unwrap_or(text);
+                self.begin(mode, question);
+                self.stopped.set(false);
+                self.held.replace(Some(String::new()));
+                self.asked_at.set(Instant::now());
+                self.assistant.ask(question);
+            }
+            Mode::Search => {
+                if let Some(visit) = web::from_typed(text) {
+                    self.begin(mode, text);
+                    self.go(visit);
+                }
+            }
+            Mode::Laptop | Mode::Quip | Mode::Calc | Mode::Shell => {
+                self.begin(mode, text);
+                self.card.transcript().finish("Not built yet: these come in the next step.");
+                self.card.content_changed(false);
+            }
+        }
+    }
+
+    fn begin(&self, mode: Mode, text: &str) {
+        self.card.transcript().begin(mode.sign(), text);
+        self.card.clear();
+        self.card.content_changed(true);
+    }
+
+    /// News from the assistant.
+    fn hear(self: &Rc<Self>, event: Event) {
+        let transcript = self.card.transcript();
+        let seconds = self.asked_at.get().elapsed().as_secs_f32();
+        match event {
+            Event::Text(text) => {
+                let ready = match self.held.take() {
+                    None => Some(text),
+                    Some(held) => {
+                        let all = held + &text;
+                        // Hold back "@..." so that it never flashes on screen.
+                        if all.trim_start().is_empty() || all.trim_start().starts_with('@') {
+                            self.held.replace(Some(all));
+                            None
+                        } else {
+                            Some(all)
+                        }
+                    }
+                };
+                if let Some(text) = ready {
+                    transcript.push(&text);
+                }
+            }
+            Event::Done => {
+                let held = self.held.take().unwrap_or_default();
+                let stopped = self.stopped.get();
+                if !stopped
+                    && let Some(visit) = web::from_reply(held.trim().lines().next().unwrap_or(""))
+                {
+                    self.go(visit);
+                    return;
+                }
+                transcript.push(&held);
+                let what = if stopped { "stopped" } else { assistant::MODEL };
+                transcript.finish(&format!("{seconds:.1}s · {what}"));
+            }
+            Event::Failed(why) => {
+                transcript.push(&self.held.take().unwrap_or_default());
+                transcript.fail(&why);
+            }
+        }
+        self.card.content_changed(false);
+    }
+
+    /// Open a page, say so, and leave.
+    fn go(self: &Rc<Self>, visit: Visit) {
+        // Let go of the keyboard first, so that the browser can take it.
+        if !web::open(&visit.url) {
+            self.card.transcript().fail("Can't open the browser (xdg-open didn't start).");
+            self.card.content_changed(false);
+            return;
+        }
+        self.card.transcript().finish(&format!("↗ {}", visit.label));
+        self.card.content_changed(false);
+        self.card.flash();
+        glib::timeout_add_local_once(
+            LINGER,
+            glib::clone!(#[weak(rename_to = app)] self, move || {
+                // Not if the person has already started on something else.
+                if !app.assistant.is_busy() && app.card.typed().1.is_empty() {
+                    app.hide();
+                    let card = app.card.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(250), move || {
+                        if !card.is_shown() {
+                            card.collapse();
+                        }
+                    });
+                }
+            }),
+        );
+    }
+
+    fn prepare(&self) {
+        // A failure is reported when there is a question to answer.
+        let _ = self.assistant.prepare();
+    }
+
+    fn new_conversation(&self) {
+        self.assistant.reset();
+        self.held.take();
+        self.card.transcript().clear();
+        self.card.content_changed(false);
     }
 
     fn show(self: &Rc<Self>) {
@@ -147,8 +318,8 @@ impl App {
             return;
         }
         let fresh = !self.window.is_visible();
-        if fresh && self.hidden_at.get().elapsed() > KEEP_DRAFT {
-            self.card.clear();
+        if let Some(id) = self.forget.take() {
+            id.remove();
         }
         self.window.set_keyboard_mode(KeyboardMode::Exclusive);
         self.card.show_card(fresh);
@@ -159,12 +330,13 @@ impl App {
             g.hold(&self.window);
         }
         self.follow_windows();
+        self.prepare();
         if self.trace {
             self.trace_first_frame();
         }
     }
 
-    fn hide(&self) {
+    fn hide(self: &Rc<Self>) {
         if !self.card.is_shown() {
             return;
         }
@@ -173,7 +345,12 @@ impl App {
         if let Some(g) = self.grabber.borrow_mut().as_mut() {
             g.release();
         }
-        self.hidden_at.set(Instant::now());
+        let forget = glib::clone!(#[weak(rename_to = app)] self, move || {
+            app.forget.take();
+            app.card.clear();
+            app.new_conversation();
+        });
+        self.forget.replace(Some(glib::timeout_add_local_once(FORGET, forget)));
         if let Some(id) = self.events.take() {
             id.remove();
         }
@@ -199,39 +376,25 @@ impl App {
         let Some(id) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE") else { return };
         let path = ipc::runtime_dir().join("hypr").join(id).join(".socket2.sock");
         let Ok(stream) = UnixStream::connect(path) else { return };
-        if stream.set_nonblocking(true).is_err() {
-            return;
-        }
-        let fd = stream.as_raw_fd();
-        let mut reader = BufReader::new(stream);
-        let mut line = Vec::new();
-        let source = glib_unix::unix_fd_add_local(
-            fd,
-            glib::IOCondition::IN | glib::IOCondition::HUP,
-            glib::clone!(#[weak(rename_to = app)] self, #[upgrade_or] ControlFlow::Break, move |_, _| {
-                loop {
-                    match reader.read_until(b'\n', &mut line) {
-                        Ok(0) => {
-                            app.events.take();
-                            return ControlFlow::Break;
-                        }
-                        Ok(_) if line.ends_with(b"\n") => {
-                            let opened = line.starts_with(b"openwindow>>");
-                            line.clear();
-                            if opened {
-                                // hide() would remove this very source, so let go of it first.
-                                app.events.take();
-                                app.hide();
-                                return ControlFlow::Break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        _ => return ControlFlow::Continue, // the rest of the line is still to come
+        let source = lines::follow(
+            stream,
+            glib::clone!(#[weak(rename_to = app)] self, #[upgrade_or] ControlFlow::Break, move |line| {
+                match line {
+                    Some(line) if !line.starts_with("openwindow>>") => ControlFlow::Continue,
+                    Some(_) => {
+                        // hide() would remove this very source, so let go of it first.
+                        app.events.take();
+                        app.hide();
+                        ControlFlow::Break
+                    }
+                    None => {
+                        app.events.take();
+                        ControlFlow::Break
                     }
                 }
             }),
         );
-        if let Some(old) = self.events.replace(Some(source)) {
+        if let Some(old) = self.events.replace(source) {
             old.remove();
         }
     }

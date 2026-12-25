@@ -5,10 +5,14 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub card: RGBA,
+    /// Inner boxes, and things under the mouse.
+    pub inner: RGBA,
+    pub selected: RGBA,
     pub text: RGBA,
     pub quiet: RGBA,
     pub accent: RGBA,
     pub on_accent: RGBA,
+    pub error: RGBA,
 }
 
 fn hex(s: &str) -> Option<RGBA> {
@@ -30,10 +34,13 @@ impl Default for Theme {
         let c = |s| hex(s).unwrap();
         Self {
             card: c("171a1f"),
+            inner: c("1d2026"),
+            selected: c("23262d"),
             text: c("e3e5f0"),
             quiet: c("a8abb5"),
             accent: c("b6c7ed"),
             on_accent: c("304060"),
+            error: c("fa746f"),
         }
     }
 }
@@ -56,10 +63,13 @@ impl Theme {
         let get = |k: &str| hex(c.get(k)?.as_str()?);
         Some(Self {
             card: get("surfaceContainer")?,
+            inner: get("surfaceContainerHigh")?,
+            selected: get("surfaceContainerHighest")?,
             text: get("onSurface")?,
             quiet: get("onSurfaceVariant")?,
             accent: get("primary")?,
             on_accent: get("onPrimary")?,
+            error: get("error")?,
         })
     }
 
@@ -67,10 +77,13 @@ impl Theme {
         let t = t.clamp(0.0, 1.0) as f32;
         Self {
             card: mix(a.card, b.card, t),
+            inner: mix(a.inner, b.inner, t),
+            selected: mix(a.selected, b.selected, t),
             text: mix(a.text, b.text, t),
             quiet: mix(a.quiet, b.quiet, t),
             accent: mix(a.accent, b.accent, t),
             on_accent: mix(a.on_accent, b.on_accent, t),
+            error: mix(a.error, b.error, t),
         }
     }
 }
@@ -81,7 +94,7 @@ mod tests {
 
     #[test]
     fn reads_the_scheme() {
-        let json = r#"{"colours":{"surfaceContainer":"000000","onSurface":"ffffff","onSurfaceVariant":"808080","primary":"ff0000","onPrimary":"00ff00"}}"#;
+        let json = r#"{"colours":{"surfaceContainer":"000000","onSurface":"ffffff","onSurfaceVariant":"808080","primary":"ff0000","onPrimary":"00ff00","surfaceContainerHigh":"111111","surfaceContainerHighest":"222222","error":"ff0000"}}"#;
         let t = Theme::parse(json).unwrap();
         assert_eq!(t.accent, RGBA::new(1.0, 0.0, 0.0, 1.0));
         assert_eq!(t.card, RGBA::new(0.0, 0.0, 0.0, 1.0));
