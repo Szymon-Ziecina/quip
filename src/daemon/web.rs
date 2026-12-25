@@ -1,4 +1,5 @@
 //! Search engines, addresses, and the `@` replies that stand for them.
+use crate::config;
 use gtk4::gio;
 use std::ffi::OsStr;
 
@@ -22,8 +23,21 @@ const ENGINES: &[(&[&str], &str, &str)] = &[
 ];
 
 /// What to type after `?`, and what it searches.
-pub fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
-    ENGINES.iter().filter(|(k, ..)| k[0] != "shopping").map(|(keys, name, _)| (keys[0], if keys[0] == "wikipl" { "wikipedia, Polish" } else { *name }))
+pub fn names() -> Vec<(String, String)> {
+    let built_in = ENGINES.iter().filter(|(k, ..)| k[0] != "shopping").map(|(keys, name, _)| {
+        (keys[0].to_string(), if keys[0] == "wikipl" { "wikipedia, Polish".into() } else { name.to_string() })
+    });
+    config::get().engines.iter().map(|(n, _)| (n.clone(), n.clone())).chain(built_in).collect()
+}
+
+pub fn is_engine(name: &str) -> bool {
+    ENGINES.iter().any(|(keys, ..)| keys.contains(&name))
+}
+
+/// Its name on screen.
+pub fn default_engine() -> String {
+    let c = config::get();
+    ENGINES.iter().find(|(keys, ..)| keys.contains(&c.search.as_str())).map_or(c.search.clone(), |(_, name, _)| name.to_string())
 }
 
 #[derive(Debug, PartialEq)]
@@ -45,7 +59,9 @@ fn encode(words: &str) -> String {
 }
 
 fn search(engine: &str, words: &str) -> Option<Visit> {
-    let (_, name, url) = ENGINES.iter().find(|(keys, ..)| keys.contains(&engine))?;
+    let config = config::get();
+    let own = config.engines.iter().find(|(n, _)| n == engine).map(|(n, u)| (n.as_str(), u.as_str()));
+    let (name, url) = own.or_else(|| ENGINES.iter().find(|(k, ..)| k.contains(&engine)).map(|(_, n, u)| (*n, *u)))?;
     let words = words.trim();
     (!words.is_empty()).then(|| Visit { url: url.replace("%s", &encode(words)), label: format!("{name} · {words}") })
 }
@@ -76,6 +92,8 @@ pub fn from_reply(line: &str) -> Option<Visit> {
     }
     let (engine, words) = line.strip_prefix("@search ")?.split_once('|')?;
     let engine = engine.trim().to_lowercase();
+    // "web" means whatever the person prefers.
+    let engine = if engine == "web" { config::get().search.clone() } else { engine };
     search(&engine, words).or_else(|| search("web", words))
 }
 
@@ -98,7 +116,7 @@ pub fn from_typed(text: &str) -> Option<Visit> {
             return Some(v);
         }
     }
-    search("web", text)
+    search(&config::get().search, text).or_else(|| search("web", text))
 }
 
 pub fn open(url: &str) -> bool {

@@ -1,4 +1,5 @@
 //! Every command, and what the list above the input shows for a half-typed line.
+use crate::config;
 use crate::matching::{fit, nearest};
 use crate::prefix::Mode;
 use crate::web;
@@ -175,13 +176,14 @@ pub fn suggest(mode: Mode, line: &str, world: &World) -> Vec<Row> {
                 more,
                 alert: false,
             };
-            let engines = || web::names().chain([("url", "any address")]);
+            let names = web::names();
+            let engines = || names.iter().map(|(k, n)| (k.as_str(), n.as_str())).chain([("url", "any address")]);
             if spaced && !rest.is_empty() && let Some((key, name)) = engines().find(|(k, _)| *k == word.to_lowercase()) {
                 return vec![row(key, rest, name, false)];
             }
             let mut rows = Vec::new();
             if !word.is_empty() {
-                rows.push(Row { mode, fill: line.trim().into(), name: line.trim().into(), help: "google".into(), ready: true, ..Row::default() });
+                rows.push(Row { mode, fill: line.trim().into(), name: line.trim().into(), help: web::default_engine(), ready: true, ..Row::default() });
             }
             if !spaced || rest.is_empty() {
                 rows.extend(engines().filter(|(k, n)| k.starts_with(word) || (word.len() > 1 && n.starts_with(word))).map(|(k, n)| row(k, "", n, true)));
@@ -220,7 +222,13 @@ pub fn suggest(mode: Mode, line: &str, world: &World) -> Vec<Row> {
                 let row = Row { mode, fill: format!("open {}", a.name), name: a.name.clone(), help: "app".into(), ready: true, ..Row::default() };
                 Some((fit(line, &a.name)? + 2, row))
             });
-            best(commands.chain(apps))
+            let config = config::get();
+            let own = config.commands.iter().filter(|_| mode == L).filter_map(|(n, _)| {
+                let fill = format!("{n} {rest}").trim().to_string();
+                let row = Row { mode, fill, name: n.clone(), args: rest.into(), help: "your command".into(), ready: true, ..Row::default() };
+                Some((fit(word, n)? + 1, row))
+            });
+            best(commands.chain(own).chain(apps))
         }
     }
 }

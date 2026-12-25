@@ -1,5 +1,6 @@
 //! What each `/` command runs. Programs get their arguments as a list: nothing typed ever goes through a shell.
 use crate::commands::{App, World};
+use crate::config;
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use std::ffi::OsStr;
@@ -144,7 +145,11 @@ pub fn plan(name: &str, rest: &str) -> Result<Plan, String> {
             ..Plan::default()
         },
         "term" => p("gtk-launch foot", "terminal"),
-        _ => return Err(format!("/{name} isn't built.")),
+        _ => match config::get().commands.iter().find(|(n, _)| n == name) {
+            // It may be a program that stays open, so don't wait for it on screen.
+            Some((_, words)) => Plan { run: words.iter().map(|w| w.replace("%s", rest)).collect(), hide: true, ..Plan::default() },
+            None => return Err(format!("There is no /{name}.")),
+        },
     })
 }
 
@@ -160,6 +165,12 @@ pub fn tidy(answer: &str) -> String {
         Some(n) => format!("{:.0}%{}", n * 100.0, if a.contains("MUTED") { ", muted" } else { "" }),
         None => a.into(),
     }
+}
+
+/// Start something and don't wait for it.
+pub fn start(args: &[String]) -> bool {
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    gio::Subprocess::newv(&args, gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE).is_ok()
 }
 
 /// Run to the end. Ok is what it printed, Err its last words.

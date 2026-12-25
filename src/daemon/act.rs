@@ -1,7 +1,7 @@
 //! What Enter does, and what the list shows on the way there.
 use super::*;
 use crate::commands::{self, Row};
-use crate::shell;
+use crate::{config, shell};
 use crate::{calc, laptop};
 
 /// Time for the leaving animation, before a screenshot.
@@ -212,7 +212,7 @@ impl App {
                 // `\/` asks about something that starts with a prefix.
                 let bare = text.strip_prefix('\\').filter(|t| t.starts_with(|c| Mode::from_prefix(c).is_some()));
                 let question = bare.unwrap_or(&text).to_string();
-                self.ask(Ask { mode, shown: question.clone(), prompt: question, kind: assistant::NORMAL, actions: true });
+                self.ask(Ask { mode, shown: question.clone(), prompt: question, kind: Kind::Normal, actions: true });
             }
             Mode::Search => {
                 if let Some(visit) = web::from_typed(&line) {
@@ -241,6 +241,22 @@ impl App {
             Mode::Laptop => self.laptop(&line),
             Mode::Quip => self.quip(&line),
         }
+    }
+
+    /// The assistant was asked to change settings. Quip checks and writes them itself.
+    pub(super) fn change_settings(self: &Rc<Self>, changes: &[(String, String)]) {
+        match config::change(changes) {
+            Ok(said) => {
+                let list: Vec<String> = said.iter().map(|s| format!("- {s}")).collect();
+                self.card.transcript().push(&list.join("\n"));
+                self.card.transcript().finish("settings saved");
+                self.remember(Kind::Normal);
+                let _ = config::load();
+                self.apply_settings();
+            }
+            Err(why) => self.card.transcript().fail(&why),
+        }
+        self.card.content_changed(false);
     }
 
     pub(super) fn begin(&self, mode: Mode, text: &str, plain: bool) {
@@ -274,7 +290,11 @@ impl App {
         self.stopped.set(false);
         self.held.replace(ask.actions.then(String::new));
         self.asked_at.set(Instant::now());
-        let main = ask.kind == assistant::NORMAL;
+        let main = ask.kind == Kind::Normal;
+        if !self.assistant.is_running() {
+            // A new process knows nothing yet.
+            self.talk.borrow_mut().iter_mut().for_each(|t| t.heard = false);
+        }
         let mut prompt = self.earlier(main) + &ask.prompt;
         self.last_ask.replace(Some(ask.clone()));
         if main {
@@ -282,7 +302,7 @@ impl App {
             self.assistant.ask(&prompt);
             return;
         }
-        if ask.kind.web {
+        if ask.kind == Kind::Web {
             prompt += "\n\n(Use the WebSearch tool, then answer briefly from what it found. End with one to three \
                        sources, each on its own line as a Markdown link: [site name](address).)";
         }
@@ -312,7 +332,7 @@ impl App {
     pub(super) fn remember(&self, kind: Kind) {
         let question = self.last_ask.borrow().as_ref().map(|a| a.shown.clone()).unwrap_or_default();
         let answer = self.card.transcript().last_answer().unwrap_or_default();
-        self.talk.borrow_mut().push(Turn { question, answer, heard: kind == assistant::NORMAL });
+        self.talk.borrow_mut().push(Turn { question, answer, heard: kind == Kind::Normal });
     }
 
     // ---- : ----
@@ -335,13 +355,13 @@ impl App {
             }
             "web" | "deep" => {
                 self.note_in_history(mode, line);
-                let kind = if name == "web" { assistant::WEB } else { assistant::DEEP };
+                let kind = if name == "web" { Kind::Web } else { Kind::Deep };
                 self.ask(ask(rest.into(), kind, name == "deep"));
             }
-            "tr" => self.ask(ask(translate(rest), assistant::NORMAL, false)),
+            "tr" => self.ask(ask(translate(rest), Kind::Normal, false)),
             "fix" => self.ask(ask(
                 format!("Correct spelling, grammar and punctuation, keeping the language, tone and line breaks. Reply with the corrected text only. {AS_DATA}{rest}"),
-                assistant::NORMAL,
+                Kind::Normal,
                 false,
             )),
             "sum" | "clip" => self.with_clipboard(line, rest),
@@ -373,22 +393,30 @@ impl App {
                 self.set_pinned(!self.card.is_pinned());
                 say(if self.card.is_pinned() { "Stays open" } else { "Closes by itself again" });
             }
-            "config" => self.report_quietly(line, "There is no settings file yet: it comes with the next step."),
+            "config" => {
+                let opened = config::ensure().is_ok_and(|p| laptop::start(&["xdg-open".into(), p.to_string_lossy().into()]));
+                let said = if opened { Ok("↗ settings".into()) } else { Err("Can't open ~/.config/quip/config.toml.".into()) };
+                self.report(mode, line, said);
+            }
             "reload" => {
                 if let Some(theme) = Theme::load() {
                     self.card.set_theme(theme);
                 }
-                say("Reloaded");
+                self.world.borrow_mut().apps.clear();
+                match config::load() {
+                    Ok(_) => {
+                        self.apply_settings();
+                        say("Reloaded");
+                    }
+                    Err(why) => {
+                        self.apply_settings();
+                        self.report(mode, line, Err(why));
+                    }
+                }
             }
             "quit" => self.main.quit(),
             _ => {}
         }
-    }
-
-    fn report_quietly(&self, line: &str, said: &str) {
-        self.begin(Mode::Quip, line, false);
-        self.card.transcript().finish(said);
-        self.card.content_changed(false);
     }
 
     fn with_clipboard(self: &Rc<Self>, line: &str, question: &str) {
@@ -406,7 +434,7 @@ impl App {
                 format!("Answer this about the text: {question}\n")
             };
             let prompt = format!("{task} {AS_DATA}{text}");
-            app.ask(Ask { mode: Mode::Quip, shown: line, prompt, kind: assistant::NORMAL, actions: false });
+            app.ask(Ask { mode: Mode::Quip, shown: line, prompt, kind: Kind::Normal, actions: false });
         });
     }
 

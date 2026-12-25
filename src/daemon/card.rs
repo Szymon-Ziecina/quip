@@ -3,6 +3,7 @@
 //! The surface around it never changes size. Only the card inside it grows, moves and fades.
 use crate::anim::{self, Anim};
 use crate::commands::Row;
+use crate::config;
 use crate::prefix::Mode;
 use crate::theme::Theme;
 use crate::transcript::Transcript;
@@ -11,10 +12,21 @@ use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, graphene, gsk, pango};
 use std::cell::{Cell, OnceCell, RefCell};
 
-pub const WIDTH: i32 = 460;
+fn width() -> i32 {
+    config::get().width
+}
 pub const BAR: i32 = 52;
 /// Distance to the right and bottom screen edges.
-pub const MARGIN: i32 = 26;
+fn margin() -> i32 {
+    config::get().margin
+}
+fn font_size() -> f64 {
+    config::get().font_size as f64
+}
+/// For hints and footers.
+fn small_size() -> f64 {
+    font_size() - 2.0
+}
 /// Room around the card for the spring's overshoot.
 const SPARE: i32 = 14;
 const RADIUS: f32 = 26.0;
@@ -207,22 +219,22 @@ mod imp {
     impl WidgetImpl for Card {
         fn measure(&self, o: gtk4::Orientation, _: i32) -> (i32, i32, i32, i32) {
             let size = match o {
-                gtk4::Orientation::Horizontal => WIDTH + MARGIN + SPARE,
-                _ => self.max_height() + MARGIN + SPARE * 2,
+                gtk4::Orientation::Horizontal => width() + margin() + SPARE,
+                _ => self.max_height() + margin() + SPARE * 2,
             };
             (size, size, -1, -1)
         }
 
         fn size_allocate(&self, w: i32, h: i32, _: i32) {
             let now = self.now();
-            let (_, tall, _, _) = self.scroll.measure(gtk4::Orientation::Vertical, WIDTH - TEXT_X - SIGN_X);
+            let (_, tall, _, _) = self.scroll.measure(gtk4::Orientation::Vertical, width() - TEXT_X - SIGN_X);
             let line = self.line_height();
             let pad = (BAR - line) as f64 / 2.0;
             let wanted = (tall.max(line) as f64 + pad * 2.0).max(BAR as f64);
             let talk = if self.collapsed.get() || self.transcript.is_empty() {
                 0.0
             } else {
-                let (_, full, _, _) = self.transcript.root.measure(gtk4::Orientation::Vertical, WIDTH);
+                let (_, full, _, _) = self.transcript.root.measure(gtk4::Orientation::Vertical, width());
                 (full as f64).min(self.max_height() as f64 - wanted)
             };
             let content = if self.listing.get() {
@@ -242,19 +254,19 @@ mod imp {
             self.view.set_child_visible(visible);
             if visible {
                 // Hung from the top edge of the card, at its final height: text never jumps while the card grows.
-                let top = (h - MARGIN) as f64 - self.bar.get().at(now) - self.content.get().at(now);
-                let at = graphene::Point::new((w - MARGIN - WIDTH) as f32, top as f32);
-                self.view.allocate(WIDTH, self.full.get() as i32, -1, Some(gsk::Transform::new().translate(&at)));
+                let top = (h - margin()) as f64 - self.bar.get().at(now) - self.content.get().at(now);
+                let at = graphene::Point::new((w - margin() - width()) as f32, top as f32);
+                self.view.allocate(width(), self.full.get() as i32, -1, Some(gsk::Transform::new().translate(&at)));
                 let adj = self.view.vadjustment();
                 let end = (adj.upper() - adj.page_size()).max(0.0);
                 if self.follow.get() && self.scroll_to.get().target() != end {
                     self.go_from(&self.scroll_to, adj.value(), end, anim::DEFAULT_EFFECTS);
                 }
             }
-            let top = (h - MARGIN) as f64 - self.bar.get().at(now) + pad;
-            let at = graphene::Point::new((w - MARGIN - WIDTH + TEXT_X) as f32, top as f32);
+            let top = (h - margin()) as f64 - self.bar.get().at(now) + pad;
+            let at = graphene::Point::new((w - margin() - width() + TEXT_X) as f32, top as f32);
             self.scroll.allocate(
-                WIDTH - TEXT_X - SIGN_X,
+                width() - TEXT_X - SIGN_X,
                 tall.max(line),
                 -1,
                 Some(gsk::Transform::new().translate(&at)),
@@ -276,15 +288,15 @@ mod imp {
             let place = self.place.get().at(now);
             let (w, h) = (obj.width() as f32, obj.height() as f32);
             let bar = self.bar.get().at(now) as f32;
-            let (left, bottom) = (w - (MARGIN + WIDTH) as f32, h - MARGIN as f32);
+            let (left, bottom) = (w - (margin() + width()) as f32, h - margin() as f32);
             let tall = bar + (self.content.get().at(now) as f32).max(0.0);
-            let rect = graphene::Rect::new(left, bottom - tall, WIDTH as f32, tall);
+            let rect = graphene::Rect::new(left, bottom - tall, width() as f32, tall);
 
             snap.save();
             snap.push_opacity(alpha);
             // Rise and scale around the middle of the bottom edge.
             let scale = (1.0 - SHRINK * (1.0 - place)) as f32;
-            let middle = left + WIDTH as f32 / 2.0;
+            let middle = left + width() as f32 / 2.0;
             snap.translate(&graphene::Point::new(middle, bottom + (RISE * (1.0 - place)) as f32));
             snap.scale(scale, scale);
             snap.translate(&graphene::Point::new(-middle, -bottom));
@@ -292,7 +304,7 @@ mod imp {
             snap.push_rounded_clip(&gsk::RoundedRect::from_rect(rect, RADIUS));
             snap.append_color(&theme.card, &rect);
             if tall > bar {
-                let area = graphene::Rect::new(left, bottom - tall, WIDTH as f32, tall - bar);
+                let area = graphene::Rect::new(left, bottom - tall, width() as f32, tall - bar);
                 let mix = self.mix.get().at(now).clamp(0.0, 1.0);
                 if mix < 1.0 && self.view.is_child_visible() {
                     snap.push_opacity(1.0 - mix);
@@ -318,7 +330,7 @@ mod imp {
                 icon.set_font_description(Some(&font));
                 let (w, h) = icon.pixel_size();
                 snap.save();
-                let (x, y) = (left + (WIDTH - 14 - w) as f32, bottom - (BAR + h) as f32 / 2.0);
+                let (x, y) = (left + (width() - 14 - w) as f32, bottom - (BAR + h) as f32 / 2.0);
                 snap.translate(&graphene::Point::new(x, y));
                 snap.append_layout(&icon, &theme.accent);
                 snap.restore();
@@ -364,7 +376,7 @@ mod imp {
             let scroll = self.list_scroll.get().at(now);
             let row = ROW as f32;
             let top = |i: f64| bottom - ((i + 1.0 - scroll) * ROW) as f32;
-            let box_ = graphene::Rect::new(left + 8.0, top(self.highlight.get().at(now)), WIDTH as f32 - 16.0, row);
+            let box_ = graphene::Rect::new(left + 8.0, top(self.highlight.get().at(now)), width() as f32 - 16.0, row);
             snap.push_rounded_clip(&gsk::RoundedRect::from_rect(box_, row / 2.0));
             snap.append_color(&theme.selected, &box_);
             snap.pop();
@@ -374,7 +386,7 @@ mod imp {
                 let layout = self.layout(t);
                 if small {
                     let mut font = layout.font_description().unwrap_or_default();
-                    font.set_absolute_size(11.0 * pango::SCALE as f64);
+                    font.set_absolute_size(small_size() * pango::SCALE as f64);
                     layout.set_font_description(Some(&font));
                 }
                 let (w, h) = layout.pixel_size();
@@ -400,9 +412,9 @@ mod imp {
                 }
                 snap.push_opacity(come);
                 let y = top(i as f64) + 6.0 * (1.0 - come as f32);
-                let (start, end) = (left + SIGN_X as f32, left + (WIDTH - SIGN_X) as f32);
+                let (start, end) = (left + SIGN_X as f32, left + (width() - SIGN_X) as f32);
                 let accent = if r.alert { theme.error } else { theme.accent };
-                let help = self.layout(&r.help).pixel_size().0 as f32 * 11.0 / 13.0;
+                let help = self.layout(&r.help).pixel_size().0 as f32 * (small_size() / font_size()) as f32;
                 let room = end - start - if r.help.is_empty() { 0.0 } else { help + 16.0 };
                 let mut x = start;
                 x += text(r.mode.sign(), false, accent, x, y, 20.0) + if r.mode == Mode::Ask { 8.0 } else { 2.0 };
@@ -419,9 +431,9 @@ mod imp {
             let obj = self.obj();
             let over = |obj: &super::Card, x: f64, y: f64| -> Option<usize> {
                 let me = obj.imp();
-                let from = (obj.height() - MARGIN) as f64 - me.bar.get().target() - y;
-                let left = (obj.width() - MARGIN - WIDTH) as f64;
-                if !me.listing.get() || from < 0.0 || from >= ROW * ROWS as f64 || x < left || x > left + WIDTH as f64 {
+                let from = (obj.height() - margin()) as f64 - me.bar.get().target() - y;
+                let left = (obj.width() - margin() - width()) as f64;
+                if !me.listing.get() || from < 0.0 || from >= ROW * ROWS as f64 || x < left || x > left + width() as f64 {
                     return None;
                 }
                 let i = (from / ROW + me.list_scroll.get().target()) as usize;
@@ -572,7 +584,7 @@ mod imp {
                     snap.restore();
                 }
             };
-            snap.push_clip(&graphene::Rect::new(x, y - 20.0, (WIDTH - TEXT_X - SIGN_X) as f32, 200.0));
+            snap.push_clip(&graphene::Rect::new(x, y - 20.0, (width() - TEXT_X - SIGN_X) as f32, 200.0));
             draw_ghost(theme.quiet.with_alpha(0.6));
             snap.pop();
 
@@ -611,10 +623,10 @@ mod imp {
             }
         }
 
-        fn layout(&self, text: &str) -> pango::Layout {
+        pub fn layout(&self, text: &str) -> pango::Layout {
             let layout = self.text.create_pango_layout(Some(text));
             let mut font = pango::FontDescription::from_string(FONT);
-            font.set_absolute_size(13.0 * pango::SCALE as f64);
+            font.set_absolute_size(font_size() * pango::SCALE as f64);
             layout.set_font_description(Some(&font));
             layout
         }
@@ -628,19 +640,19 @@ mod imp {
         }
 
         pub fn max_height(&self) -> i32 {
-            // 60% of the shortest screen, so the surface fits on any of them.
+            // Of the shortest screen, so the surface fits on any of them.
             let shortest = gdk::Display::default()
                 .map(|d| d.monitors())
                 .and_then(|m| m.iter::<gdk::Monitor>().flatten().map(|m| m.geometry().height()).min())
                 .unwrap_or(1300);
-            shortest * 6 / 10
+            shortest * config::get().max_height / 100
         }
 
         /// Clicks beside the card must reach whatever is under it.
         fn update_input_region(&self, w: i32, h: i32, height: f64) {
             if let Some(surface) = self.obj().native().and_then(|n| n.surface()) {
                 let height = height.ceil() as i32;
-                let card = gtk4::cairo::RectangleInt::new(w - MARGIN - WIDTH, h - MARGIN - height, WIDTH, height);
+                let card = gtk4::cairo::RectangleInt::new(w - margin() - width(), h - margin() - height, width(), height);
                 surface.set_input_region(Some(&gtk4::cairo::Region::create_rectangle(&card)));
             }
         }
@@ -976,6 +988,14 @@ impl Card {
         self.queue_draw();
     }
 
+    /// Sizes may have changed.
+    pub fn restyle(&self) {
+        let me = self.imp();
+        me.scroll.set_max_content_height(me.layout(INPUT_MAX).pixel_size().1);
+        self.queue_resize();
+        self.refresh_input_region();
+    }
+
     pub fn typed(&self) -> (Mode, String) {
         let buffer = self.imp().text.buffer();
         (self.imp().mode.get(), buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).into())
@@ -1045,7 +1065,7 @@ pub fn css(t: &Theme) -> String {
             background: none; box-shadow: none; border: none; outline: none; padding: 0; margin: 0; min-height: 0;
         }}
         window.quip textview, window.quip label {{
-            font-family: \"{FONT}\"; font-size: 13px; color: {text}; caret-color: transparent;
+            font-family: \"{FONT}\"; font-size: {size}px; color: {text}; caret-color: transparent;
             transition: color 400ms cubic-bezier(0.34, 0.80, 0.34, 1);
         }}
         window.quip selection {{ background-color: alpha({accent}, 0.3); color: {text}; }}
@@ -1053,8 +1073,8 @@ pub fn css(t: &Theme) -> String {
         window.quip label.answer, window.quip label.mark {{ line-height: 1.35; }}
         window.quip label.question {{ color: {quiet}; }}
         window.quip label.spinner, window.quip label.mark {{ color: {accent}; }}
-        window.quip label.footer {{ font-size: 11px; color: {quiet}; }}
-        window.quip label.footer.error {{ font-size: 13px; color: {error}; }}
+        window.quip label.footer {{ font-size: {small}px; color: {quiet}; }}
+        window.quip label.footer.error {{ font-size: {size}px; color: {error}; }}
         window.quip link {{ color: {accent}; text-decoration: underline; }}
         window.quip .code {{ background: {inner}; border-radius: 18px; padding: 12px 12px 12px 14px; }}
         window.quip .code button {{
@@ -1064,6 +1084,8 @@ pub fn css(t: &Theme) -> String {
         window.quip .code button:hover {{ background: {selected}; }}
         window.quip .code button label {{ font-family: \"Material Symbols Rounded\"; font-size: 17px; color: {quiet}; }}
         window.quip .code button:hover label {{ color: {accent}; }}",
+        size = font_size(),
+        small = small_size(),
         text = t.text,
         quiet = t.quiet,
         accent = t.accent,

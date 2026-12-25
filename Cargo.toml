@@ -19,6 +19,7 @@ glib-unix = "0.22.8"
 gtk4 = { version = "0.11", features = ["v4_18"] }
 gtk4-layer-shell = "0.9"
 serde_json = "1"
+toml_edit = "0.25.22"
 # dlopen: linking libwayland directly would load it before gtk4-layer-shell, which then stops working
 wayland-client = { version = "0.31", features = ["dlopen"] }
 wayland-protocols-hyprland = { version = "1.2.0", features = ["client"] }

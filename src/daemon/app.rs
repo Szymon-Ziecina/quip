@@ -1,8 +1,9 @@
 //! The long-running side: owns the window, the socket and the colours.
-use crate::assistant::{self, Assistant, Event, Kind};
+use crate::assistant::{Assistant, Event, Kind};
 use crate::card::{self, Card};
 use crate::grab::Grabber;
 use crate::commands::World;
+use crate::config;
 use crate::history;
 use crate::ipc;
 use crate::lines;
@@ -50,6 +51,9 @@ struct Turn {
 
 struct App {
     window: gtk4::Window,
+    style: gtk4::CssProvider,
+    /// A mistake in the settings file that hasn't been shown yet.
+    complaint: RefCell<Option<String>>,
     card: Card,
     main: glib::MainLoop,
     assistant: Rc<Assistant>,
@@ -111,8 +115,18 @@ pub fn run(show: bool) {
     let _ = std::fs::remove_file(ipc::socket_path());
 }
 
+fn watch_file(path: std::path::PathBuf, changed: impl Fn() + 'static) {
+    let file = gio::File::for_path(path);
+    if let Ok(monitor) = file.monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+        monitor.connect_changed(move |_, _, _, _| changed());
+        // The monitor stops when dropped, and it has to last as long as the process.
+        std::mem::forget(monitor);
+    }
+}
+
 impl App {
     fn build() -> Rc<Self> {
+        let complaint = config::load().err();
         let theme = Theme::load().unwrap_or_default();
         let provider = gtk4::CssProvider::new();
         provider.load_from_string(&card::css(&theme));
@@ -135,9 +149,11 @@ impl App {
 
         let app = Rc::new_cyclic(|me: &std::rc::Weak<Self>| Self {
             window,
+            style: provider,
+            complaint: RefCell::new(complaint),
             card,
             main: glib::MainLoop::new(None, false),
-            assistant: Self::assistant(me, assistant::NORMAL),
+            assistant: Self::assistant(me, Kind::Normal),
             other: RefCell::default(),
             talk: RefCell::default(),
             last_ask: RefCell::default(),
@@ -157,7 +173,7 @@ impl App {
             grabber: RefCell::new(gdk::Display::default().as_ref().and_then(Grabber::new)),
             trace: std::env::var_os("QUIP_TRACE").is_some(),
         });
-        app.connect(provider);
+        app.connect();
         app
     }
 
@@ -170,7 +186,7 @@ impl App {
         })
     }
 
-    fn connect(self: &Rc<Self>, provider: gtk4::CssProvider) {
+    fn connect(self: &Rc<Self>) {
         let window = &self.window;
         self.card.on_gone(glib::clone!(#[weak(rename_to = app)] self, move || {
             app.window.set_visible(false);
@@ -197,18 +213,32 @@ impl App {
         window.add_controller(keys);
 
         // New wallpaper, new colours.
-        let monitor = gio::File::for_path(Theme::path())
-            .monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE);
-        if let Ok(monitor) = monitor {
-            let card = self.card.clone();
-            monitor.connect_changed(move |_, _, _, _| {
-                if let Some(theme) = Theme::load() {
-                    provider.load_from_string(&card::css(&theme));
-                    card.set_theme(theme);
-                }
-            });
-            // The monitor stops when dropped, and it has to last as long as the process.
-            std::mem::forget(monitor);
+        watch_file(Theme::path(), glib::clone!(#[weak(rename_to = app)] self, move || {
+            if let Some(theme) = Theme::load() {
+                app.style.load_from_string(&card::css(&theme));
+                app.card.set_theme(theme);
+            }
+        }));
+        let _ = std::fs::create_dir_all(config::path().parent().expect("has a folder"));
+        watch_file(config::path(), glib::clone!(#[weak(rename_to = app)] self, move || {
+            let was = config::get();
+            app.complaint.replace(config::load().err());
+            if was != config::get() {
+                app.apply_settings();
+            }
+        }));
+    }
+
+    fn apply_settings(self: &Rc<Self>) {
+        self.style.load_from_string(&card::css(&Theme::load().unwrap_or_default()));
+        self.card.restyle();
+        // The assistant is told about settings when it starts.
+        if !self.assistant.is_busy() {
+            self.assistant.end();
+            if self.card.is_shown() {
+                self.prepare();
+            }
+            self.talk.borrow_mut().iter_mut().for_each(|t| t.heard = false);
         }
     }
 
@@ -294,7 +324,11 @@ impl App {
             Event::Done => {
                 let held = self.held.take().unwrap_or_default();
                 let stopped = self.stopped.get();
-                let kind = self.other.take().map_or(assistant::NORMAL, |o| o.kind);
+                let kind = self.other.take().map_or(Kind::Normal, |o| o.kind);
+                if !stopped && let Some(changes) = config::from_reply(&held) {
+                    self.change_settings(&changes);
+                    return;
+                }
                 if !stopped
                     && let Some(visit) = web::from_reply(held.trim().lines().next().unwrap_or(""))
                 {
@@ -302,10 +336,10 @@ impl App {
                     return;
                 }
                 transcript.push(&held);
-                let what = match (stopped, kind.web) {
+                let what = match (stopped, kind == Kind::Web) {
                     (true, _) => "stopped".into(),
-                    (_, true) => format!("{}, web", kind.model),
-                    _ => kind.model.to_string(),
+                    (_, true) => format!("{}, web", kind.model()),
+                    _ => kind.model(),
                 };
                 transcript.finish(&format!("{seconds:.1}s · {what}"));
                 self.remember(kind);
@@ -381,6 +415,11 @@ impl App {
             self.window.set_visible(true);
         }
         self.hold_focus();
+        if let Some(why) = self.complaint.take() {
+            self.card.transcript().begin(Mode::Quip.sign(), "config", false);
+            self.card.transcript().fail(&why);
+            self.card.content_changed(true);
+        }
         self.follow_windows();
         self.prepare();
         self.world.borrow_mut().apps.clear(); // looked up again when needed: something may have been installed
@@ -441,7 +480,7 @@ impl App {
             self.draft.replace(Some(mode.join(&text)));
         }
         self.card.clear();
-        if !self.is_busy() {
+        if !self.is_busy() && !config::get().keep_chat {
             self.new_conversation();
             self.card.collapse();
         }

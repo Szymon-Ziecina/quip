@@ -665,6 +665,7 @@ dependencies = [
  "gtk4",
  "gtk4-layer-shell",
  "serde_json",
+ "toml_edit",
  "wayland-client",
  "wayland-protocols-hyprland",
 ]
@@ -829,6 +830,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

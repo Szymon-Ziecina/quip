@@ -1,5 +1,5 @@
 //! One `claude` process per conversation. It has no tools and doesn't know the user's settings or projects.
-use crate::lines;
+use crate::{config, lines, manual};
 use gtk4::glib::{self, ControlFlow};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -8,19 +8,25 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-/// Which model, and whether it may search the web. It never gets any other tool.
+/// What a process is for. Only `Web` gets a tool, and that is searching the web.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Kind {
-    pub model: &'static str,
-    pub web: bool,
+pub enum Kind {
+    Normal,
+    Web,
+    Deep,
 }
 
-pub const NORMAL: Kind = Kind { model: "haiku", web: false };
-pub const WEB: Kind = Kind { model: "haiku", web: true };
-pub const DEEP: Kind = Kind { model: "sonnet", web: false };
+impl Kind {
+    pub fn model(self) -> String {
+        let c = config::get();
+        if self == Self::Deep { c.deep_model.clone() } else { c.model.clone() }
+    }
+}
 
-const PROMPT: &str = include_str!("../../assistant/system-prompt.txt");
+/// Without a sign of life for this long, something is wrong.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -42,16 +48,30 @@ pub struct Assistant {
     pub kind: Kind,
     running: RefCell<Option<Running>>,
     busy: Cell<bool>,
+    /// Counts processes, so that the last words of an old one aren't taken for the new one's.
+    round: Cell<u32>,
+    heard_at: Cell<Instant>,
     on_event: Box<dyn Fn(Event)>,
 }
 
 impl Assistant {
     pub fn new(kind: Kind, on_event: impl Fn(Event) + 'static) -> Rc<Self> {
-        Rc::new(Self { kind, running: RefCell::default(), busy: Cell::new(false), on_event: Box::new(on_event) })
+        Rc::new(Self {
+            kind,
+            running: RefCell::default(),
+            busy: Cell::new(false),
+            round: Cell::new(0),
+            heard_at: Cell::new(Instant::now()),
+            on_event: Box::new(on_event),
+        })
     }
 
     pub fn is_busy(&self) -> bool {
         self.busy.get()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.borrow().is_some()
     }
 
     /// Start the process ahead of the first question: that saves most of a second.
@@ -63,15 +83,15 @@ impl Assistant {
         let (input, stdin) = UnixStream::pair()?;
         let local = glib::home_dir().join(".local/bin/claude");
         let mut c = Command::new(if local.exists() { local.as_os_str() } else { "claude".as_ref() });
-        c.args(["-p", "--model", self.kind.model, "--system-prompt", PROMPT, "--setting-sources", "", "--strict-mcp-config"])
-            .args(["--tools", if self.kind.web { "WebSearch" } else { "" }, "--disable-slash-commands", "--no-session-persistence"])
+        c.args(["-p", "--model", &self.kind.model(), "--system-prompt", &manual::system_prompt(), "--setting-sources", "", "--strict-mcp-config"])
+            .args(["--tools", if self.kind == Kind::Web { "WebSearch" } else { "" }, "--disable-slash-commands", "--no-session-persistence"])
             .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
             .arg("--include-partial-messages")
             .current_dir("/")
             .stdin(Stdio::from(OwnedFd::from(stdin)))
             .stdout(Stdio::from(OwnedFd::from(theirs)))
             .stderr(Stdio::null());
-        if self.kind.web {
+        if self.kind == Kind::Web {
             c.args(["--allowedTools", "WebSearch"]);
         }
         for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("CLAUDE")) {
@@ -79,11 +99,17 @@ impl Assistant {
         }
         let child = c.spawn()?;
         let me = Rc::downgrade(self);
+        let round = self.round.get();
         let source = lines::follow(output, move |line| {
-            let Some(me) = me.upgrade() else { return ControlFlow::Break };
+            let Some(me) = me.upgrade().filter(|me| me.round.get() == round) else { return ControlFlow::Break };
+            me.heard_at.set(Instant::now());
             match line {
                 Some(line) => {
                     if let Some(event) = understand(line) {
+                        // It would keep trying for minutes.
+                        if line.contains("\"api_retry\"") {
+                            me.end();
+                        }
                         me.pass_on(event);
                     }
                 }
@@ -95,7 +121,7 @@ impl Assistant {
                     me.pass_on(Event::Failed("The assistant stopped unexpectedly. Ask again to restart it.".into()));
                 }
             }
-            ControlFlow::Continue
+            if me.round.get() == round { ControlFlow::Continue } else { ControlFlow::Break }
         });
         self.running.replace(Some(Running { child, input, source }));
         Ok(())
@@ -121,13 +147,31 @@ impl Assistant {
     pub fn ask(self: &Rc<Self>, question: &str) {
         let started = self.prepare();
         self.busy.set(true);
+        self.heard_at.set(Instant::now());
+        self.watch();
         let message = json!({"type": "user", "message": {"role": "user", "content": question}});
         if started.is_err() {
-            self.pass_on(Event::Failed("Can't start Claude Code. Check that `claude` works in a terminal.".into()));
+            self.pass_on(Event::Failed("Can't start Claude Code. Check that it works in a terminal: claude".into()));
         } else if !self.send(message) {
             self.end();
             self.pass_on(Event::Failed("The assistant had stopped. Ask again to restart it.".into()));
         }
+    }
+
+    fn watch(self: &Rc<Self>) {
+        let me = Rc::downgrade(self);
+        let round = self.round.get();
+        glib::timeout_add_seconds_local(5, move || {
+            let Some(me) = me.upgrade().filter(|me| me.busy.get() && me.round.get() == round) else {
+                return ControlFlow::Break;
+            };
+            if me.heard_at.get().elapsed() < PATIENCE {
+                return ControlFlow::Continue;
+            }
+            me.end();
+            me.pass_on(Event::Failed("No answer for a minute. Check the connection and ask again.".into()));
+            ControlFlow::Break
+        });
     }
 
     /// Stop the answer but keep the conversation. The process still reports the end, as an error, which `understand`
@@ -138,6 +182,7 @@ impl Assistant {
 
     /// Forget the conversation.
     pub fn end(&self) {
+        self.round.set(self.round.get() + 1);
         if let Some(mut r) = self.running.take() {
             if let Some(source) = r.source.take() {
                 source.remove();
@@ -176,19 +221,26 @@ fn understand(line: &str) -> Option<Event> {
             Some(Event::Failed(explain(v["result"].as_str().unwrap_or(""))))
         }
         "result" => Some(Event::Done),
+        "system" if v["subtype"] == "api_retry" => match (v["error_status"].as_u64(), v["attempt"].as_u64()?) {
+            (None, 2..) => Some(Event::Failed(OFFLINE.into())),
+            (Some(_), 4..) => Some(Event::Failed("Claude is overloaded right now. Try again in a moment.".into())),
+            _ => None,
+        },
         _ => None,
     }
 }
+
+const OFFLINE: &str = "No connection. Check the Wi-Fi and ask again. Commands with /, = and $ still work.";
 
 fn explain(error: &str) -> String {
     let e = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
     if has(&["login", "api key", "authenticat", "oauth"]) {
-        "Not logged in. Run `claude` in a terminal and log in.".into()
+        "Not logged in. Run claude in a terminal and log in.".into()
     } else if has(&["limit"]) {
         format!("Claude's limit is reached. {}", error.lines().next().unwrap_or(""))
     } else if has(&["connect", "network", "fetch", "enotfound", "timed out", "timeout"]) {
-        "No connection. Check the Wi-Fi and ask again.".into()
+        OFFLINE.into()
     } else {
         format!("Something went wrong: {}", error.lines().next().unwrap_or("no details"))
     }
@@ -207,6 +259,17 @@ mod tests {
         assert_eq!(understand(r#"{"type":"result","is_error":false,"result":"Hi"}"#), Some(Event::Done));
         assert_eq!(understand(r#"{"type":"result","is_error":true,"subtype":"error_during_execution"}"#), Some(Event::Done));
         assert_eq!(understand("not json"), None);
+    }
+
+    #[test]
+    fn notices_being_offline() {
+        let retry = |n: u32, status: &str| {
+            understand(&format!(r#"{{"type":"system","subtype":"api_retry","attempt":{n},"error_status":{status}}}"#))
+        };
+        assert_eq!(retry(1, "null"), None);
+        assert_eq!(retry(2, "null"), Some(Event::Failed(OFFLINE.into())));
+        assert_eq!(retry(2, "529"), None);
+        assert!(matches!(retry(4, "529"), Some(Event::Failed(_))));
     }
 
     #[test]

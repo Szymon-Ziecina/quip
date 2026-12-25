@@ -1,0 +1,86 @@
+//! What the assistant knows about Quip itself. Made from the same tables Quip runs on, so it is never out of date.
+use crate::commands::COMMANDS;
+use crate::config::{self, SETTINGS};
+use crate::prefix::Mode;
+use crate::web;
+use std::fmt::Write;
+
+const PROMPT: &str = include_str!("../../assistant/system-prompt.txt");
+
+const HOW: &str = "\
+# How Quip works
+
+This is reference material for questions about Quip and for things the person wants done on the laptop. You can't run \
+any of these commands. When one fits, answer with a short sentence that says what to type, for example: Type `/vol 40` to \
+set the volume. Only name commands listed here. Lines with @ are between you and Quip: never mention them. To change a \
+setting, the person just asks you, as in \"use duckduckgo\".
+
+The Copilot key opens and closes the bar. The first character decides what happens:
+- no prefix: a question for you. You answer, open a page, start a browser search, or change a setting
+- `/` does something on the laptop
+- `:` controls Quip and the conversation
+- `?words` searches the web right away. A name in front picks the engine: `?yt cats`
+- `=` calculates and converts while typing, Enter copies: `=15% of 240`, `=80 usd to pln`
+- `$` runs a shell command in the home folder and shows its output, for at most 30 seconds
+- `\\` in front asks you about something that starts with one of these characters
+A list with suggestions appears while typing. It forgives typos and unique beginnings are enough (`/br 40`).
+
+Keys: Enter sends or runs. Tab completes. Up and Down pick from the list, or bring back earlier questions when the input \
+is empty. Shift+Enter makes a new line. Esc goes one step back: leaves a prefix, stops an answer, shrinks to the bar, \
+closes. Backspace at the start leaves a prefix and keeps the text. Ctrl+C copies the answer, Ctrl+L starts a new \
+conversation, Page Up and Page Down scroll. Clicking elsewhere closes the bar, unless `:pin` is on.
+";
+
+pub fn system_prompt() -> String {
+    let c = config::get();
+    let mut out = format!("{}\n\n{HOW}", PROMPT.trim());
+    for (mode, title) in [(Mode::Laptop, "Laptop commands"), (Mode::Quip, "Quip commands")] {
+        let _ = writeln!(out, "\n{title}:");
+        for x in COMMANDS.iter().filter(|x| x.mode == mode) {
+            let args = if x.args.is_empty() { String::new() } else { format!(" {}", x.args) };
+            let _ = writeln!(out, "{}{}{args}: {}", mode.sign(), x.name, x.help);
+        }
+        if mode == Mode::Laptop {
+            out += "/ and the name of any installed app starts it. /reboot, /shutdown, /logout and /kill ask for a second Enter.\n";
+            for (name, _) in &c.commands {
+                let _ = writeln!(out, "/{name}: the person's own command");
+            }
+        }
+    }
+    let engines: Vec<String> = web::names().into_iter().map(|(k, n)| format!("?{k} ({n})")).collect();
+    let _ = writeln!(out, "\nSearch engines: {}, ?url (opens an address)", engines.join(", "));
+    out += "\nSettings, for @set, with their present values:\n";
+    let now = |key: &str| match key {
+        "search" => c.search.clone(),
+        "model" => c.model.clone(),
+        "deep_model" => c.deep_model.clone(),
+        "keep_chat" => c.keep_chat.to_string(),
+        "width" => c.width.to_string(),
+        "margin" => c.margin.to_string(),
+        "font_size" => c.font_size.to_string(),
+        "max_height" => c.max_height.to_string(),
+        _ => String::new(),
+    };
+    for (key, what, accepts) in SETTINGS {
+        let _ = writeln!(out, "{key} = {}: {what}. Accepts {accepts}", now(key));
+    }
+    out += "engines.NAME: an extra search engine, a web address with %s where the words go\n\
+            The file is ~/.config/quip/config.toml, `:config` opens it. Own `/` commands can only be added there by the \
+            person, under [commands], as a program and its arguments: notes = [\"code\", \"/home/me/notes\"]. Saving is enough.\n\
+            Colours follow the wallpaper and can't be set. Nothing else about Quip can be changed.\n";
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn covers_everything() {
+        let p = super::system_prompt();
+        for c in super::COMMANDS {
+            assert!(p.contains(&format!("{}{}", c.mode.sign(), c.name)), "{}", c.name);
+        }
+        for (key, ..) in super::SETTINGS {
+            assert!(p.contains(&format!("\n{key} = ")) && !p.contains(&format!("\n{key} = :")), "{key}");
+        }
+    }
+}
