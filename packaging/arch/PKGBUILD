@@ -1,0 +1,54 @@
+# Maintainer: Szymon-Ziecina <https://github.com/Szymon-Ziecina>
+
+pkgname=quip
+_name=quip
+pkgver=0.3.1
+pkgrel=1
+pkgdesc="A tiny AI bar for Hyprland"
+arch=("x86_64")
+url="https://github.com/Szymon-Ziecina/$_name"
+license=("MIT")
+depends=(cairo libgcc glib2 glibc graphene gtk4 gtk4-layer-shell pango)
+makedepends=("cargo")
+optdepends=(
+  "curl: web answers"
+  "claude-code: AI answers"
+  "libqalculate: calculator"
+  "xdg-utils: opening links"
+  "ttf-jetbrains-mono-nerd: intended font"
+  "ttf-material-symbols-variable: icons"
+  "wireplumber: volume control"
+  "networkmanager: Wi-Fi control"
+  "bluez-utils: Bluetooth control"
+  "hyprpicker: colour picker"
+  "foot: terminal commands"
+)
+source=("$_name-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=("66bf96d558c0baa7077fd6bc6c6047f437773452d23c550f57ab888ba96a98c2")
+
+prepare() {
+  cd "$_name-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$_name-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_name-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen
+}
+
+package() {
+  cd "$_name-$pkgver"
+  install -Dm755 -t "$pkgdir/usr/bin" "target/release/$_name" "target/release/$_name-daemon"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md
+}
