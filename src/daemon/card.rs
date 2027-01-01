@@ -77,6 +77,8 @@ mod imp {
         /// Progress of the staggered row entrance.
         row_entrance: Cell<AnimatedValue>,
         completion: RefCell<String>,
+        /// Replaces the placeholder of the mode.
+        hint: Cell<Option<&'static str>>,
         notice: RefCell<Option<String>>,
         notice_timer: RefCell<Option<glib::SourceId>>,
         pub pinned: Cell<bool>,
@@ -127,6 +129,7 @@ mod imp {
                 list_scroll: Cell::new(AnimatedValue::new(0.0)),
                 row_entrance: Cell::new(AnimatedValue::new(1.0)),
                 completion: RefCell::default(),
+                hint: Cell::default(),
                 notice: RefCell::default(),
                 notice_timer: RefCell::default(),
                 pinned: Cell::new(false),
@@ -573,6 +576,12 @@ mod imp {
             self.obj().queue_draw();
         }
 
+        pub fn set_hint(&self, hint: Option<&'static str>) {
+            if self.hint.replace(hint) != hint {
+                self.obj().queue_draw();
+            }
+        }
+
         /// Briefly shows a message in the empty input.
         pub fn show_notice(&self, note: &str) {
             self.notice.replace(Some(note.into()));
@@ -620,7 +629,8 @@ mod imp {
                 snap.save();
                 snap.translate(&graphene::Point::new(x + cell + 5.0, y));
                 let note = self.notice.borrow();
-                let (words, strength) = note.as_deref().map_or((self.mode.get().hint(), 0.6), |n| (n, 1.0));
+                let (words, strength) =
+                    note.as_deref().map_or((self.hint.get().unwrap_or(self.mode.get().hint()), 0.6), |n| (n, 1.0));
                 snap.append_layout(&self.layout(words), &theme.muted.with_alpha(hint * strength));
                 snap.restore();
             }
@@ -1065,6 +1075,11 @@ impl Card {
         self.imp().set_completion(ghost);
     }
 
+    /// Shows a different placeholder in the empty input. `None` restores the one of the mode.
+    pub fn set_hint(&self, hint: Option<&'static str>) {
+        self.imp().set_hint(hint);
+    }
+
     pub fn show_notice(&self, note: &str) {
         self.imp().show_notice(note);
     }
@@ -1166,6 +1181,10 @@ pub fn css(t: &Theme) -> String {
         window.quip label.footer {{ font-size: {small}px; color: {quiet}; }}
         window.quip label.footer.error {{ font-size: {size}px; color: {error}; }}
         window.quip link {{ color: {accent}; text-decoration: underline; }}
+        window.quip .choice {{ padding: 5px 12px; margin: 0 -12px; border-radius: 99px; transition: background 150ms; }}
+        window.quip .choice:hover {{ background: {inner}; }}
+        window.quip .choice.selected {{ background: {selected}; }}
+        window.quip .choice label.mark {{ line-height: 1; }}
         window.quip .code {{ background: {inner}; border-radius: 18px; padding: 12px 12px 12px 14px; }}
         window.quip .code button {{
             background: none; border: none; box-shadow: none; outline: none; padding: 4px; margin: -2px;

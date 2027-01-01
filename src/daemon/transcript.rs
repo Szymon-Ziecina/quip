@@ -4,19 +4,24 @@ use crate::theme::Theme;
 use crate::web;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib, pango};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// Fade-in time of new text, in microseconds.
 const FADE_MICROS: i64 = 120_000;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+type ChoiceHandler = Box<dyn Fn(usize)>;
+
 pub struct Transcript {
     pub root: gtk4::Box,
     entries: RefCell<Vec<Entry>>,
     theme: Cell<Theme>,
     spinner: RefCell<Option<glib::SourceId>>,
+    /// Called with the index of a clicked choice.
+    on_choice: Rc<OnceCell<ChoiceHandler>>,
 }
 
 struct Entry {
@@ -24,6 +29,8 @@ struct Entry {
     body: gtk4::Box,
     spinner: gtk4::Label,
     footer: gtk4::Label,
+    /// Options the user can pick from, below the text.
+    choices: gtk4::Box,
     source: String,
     /// Command output, displayed without Markdown formatting.
     raw: bool,
@@ -218,7 +225,13 @@ impl Transcript {
     pub fn new() -> Self {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         root.add_css_class("transcript");
-        Self { root, entries: RefCell::default(), theme: Cell::default(), spinner: RefCell::default() }
+        Self {
+            root,
+            entries: RefCell::default(),
+            theme: Cell::default(),
+            spinner: RefCell::default(),
+            on_choice: Rc::default(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -257,7 +270,15 @@ impl Transcript {
         let footer = label("footer");
         footer.set_xalign(1.0);
         footer.set_visible(false);
-        for w in [asked.upcast_ref::<gtk4::Widget>(), spinner.upcast_ref(), body.upcast_ref(), footer.upcast_ref()] {
+        let choices = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        choices.set_visible(false);
+        for w in [
+            asked.upcast_ref::<gtk4::Widget>(),
+            spinner.upcast_ref(),
+            body.upcast_ref(),
+            choices.upcast_ref(),
+            footer.upcast_ref(),
+        ] {
             frame.append(w);
         }
         body.set_visible(false);
@@ -267,6 +288,7 @@ impl Transcript {
             body,
             spinner,
             footer,
+            choices,
             source: String::new(),
             raw,
             fading: Vec::new(),
@@ -314,6 +336,73 @@ impl Transcript {
             e.footer.set_label(footer);
             e.footer.set_visible(!footer.is_empty());
         });
+    }
+
+    pub fn connect_choice(&self, f: impl Fn(usize) + 'static) {
+        let _ = self.on_choice.set(Box::new(f));
+    }
+
+    /// Replaces the answer of the last entry with a question and numbered options, each a name and a note.
+    pub fn offer_choices(&self, question: &str, options: &[(&str, &str)], selected: usize) {
+        self.stop_spinner();
+        self.with_last(|e, theme| {
+            while let Some(old) = e.choices.first_child() {
+                e.choices.remove(&old);
+            }
+            for (i, (name, note)) in options.iter().enumerate() {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                row.add_css_class("choice");
+                let number = label("mark");
+                number.set_label(&format!("{}.", i + 1));
+                let text = label("answer");
+                text.set_label(name);
+                text.set_hexpand(true);
+                let site = label("footer");
+                site.set_label(note);
+                for part in [&number, &text, &site] {
+                    row.append(part);
+                }
+                let click = gtk4::GestureClick::new();
+                let on_choice = self.on_choice.clone();
+                click.connect_released(move |_, _, _, _| {
+                    if let Some(f) = on_choice.get() {
+                        f(i);
+                    }
+                });
+                row.add_controller(click);
+                e.choices.append(&row);
+            }
+            e.choices.set_visible(!options.is_empty());
+            e.footer.set_visible(false);
+            e.streaming = false;
+            e.fading.clear();
+            e.source = question.into();
+            e.body.set_visible(!question.is_empty());
+            e.update(theme, glib::monotonic_time());
+        });
+        self.select_choice(selected);
+    }
+
+    pub fn select_choice(&self, selected: usize) {
+        self.with_last(|e, _| {
+            let mut row = e.choices.first_child();
+            let mut i = 0;
+            while let Some(widget) = row {
+                if i == selected {
+                    widget.add_css_class("selected")
+                } else {
+                    widget.remove_css_class("selected")
+                }
+                row = widget.next_sibling();
+                i += 1;
+            }
+        });
+    }
+
+    /// Removes the question and its options.
+    pub fn end_choice(&self, footer: &str) {
+        self.offer_choices("", &[], 0);
+        self.finish(footer);
     }
 
     pub fn fail(&self, why: &str) {

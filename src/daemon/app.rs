@@ -12,7 +12,7 @@ use crate::line_reader;
 use crate::mode::Mode;
 use crate::shell::Shell;
 use crate::theme::Theme;
-use crate::web::{self, Link};
+use crate::web::{self, Link, Target};
 use glib::ControlFlow;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
@@ -52,6 +52,16 @@ struct Turn {
     known_to_assistant: bool,
 }
 
+/// See `App::engine_choice`.
+struct EngineChoice {
+    /// What to search for afterwards.
+    words: String,
+    /// Position in the list.
+    selected: usize,
+    /// Whether the address of an unlisted one is being typed.
+    is_custom: bool,
+}
+
 struct App {
     window: gtk4::Window,
     css_provider: gtk4::CssProvider,
@@ -73,6 +83,8 @@ struct App {
     draft: RefCell<Option<String>>,
     /// The command waiting for a second Enter.
     pending_confirmation: RefCell<Option<String>>,
+    /// A search that waits for the user to choose the default search engine.
+    engine_choice: RefCell<Option<EngineChoice>>,
     /// Incremented on every edit, so that outdated asynchronous results can be discarded.
     input_revision: Cell<u64>,
     /// Whether a system command is running.
@@ -170,6 +182,7 @@ impl App {
             history_position: Cell::default(),
             draft: RefCell::default(),
             pending_confirmation: RefCell::default(),
+            engine_choice: RefCell::default(),
             input_revision: Cell::default(),
             command_running: Cell::default(),
             shell: RefCell::default(),
@@ -217,6 +230,11 @@ impl App {
             #[weak(rename_to = app)]
             self,
             move || app.submit()
+        ));
+        self.card.transcript().connect_choice(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            move |i| app.choose_engine(Some(i))
         ));
         window.connect_map(glib::clone!(
             #[weak(rename_to = app)]
@@ -311,6 +329,9 @@ impl App {
             gdk::Key::Page_Up => self.card.scroll_pages(-0.8),
             gdk::Key::Page_Down => self.card.scroll_pages(0.8),
             gdk::Key::l if ctrl => {
+                if self.engine_choice.borrow().is_some() {
+                    self.card.clear();
+                }
                 self.new_conversation();
                 self.prepare();
             }
@@ -320,6 +341,10 @@ impl App {
                     self.window.clipboard().set_text(&text);
                 }
             }
+            gdk::Key::Up | gdk::Key::Down | gdk::Key::Tab if self.engine_choice.borrow().is_some() => match key {
+                gdk::Key::Up => self.move_engine_choice(-1),
+                _ => self.move_engine_choice(1),
+            },
             gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
                 if let Some(row) = self.card.selected_row().filter(|r| !r.is_warning) {
                     self.complete(&row);
@@ -387,8 +412,8 @@ impl App {
                     self.change_settings(&changes);
                     return;
                 }
-                if !stopped && let Some(link) = web::from_reply(held.trim().lines().next().unwrap_or("")) {
-                    self.open_link(link);
+                if !stopped && let Some(target) = web::from_reply(held.trim().lines().next().unwrap_or("")) {
+                    self.go_to(target);
                     return;
                 }
                 transcript.push(&held);
@@ -540,7 +565,7 @@ impl App {
     fn on_hidden(self: &Rc<Self>) {
         self.set_pinned(false);
         let (mode, text) = self.card.input();
-        if !text.trim().is_empty() {
+        if !text.trim().is_empty() && self.engine_choice.borrow().is_none() {
             self.draft.replace(Some(mode.join(&text)));
         }
         self.card.clear();

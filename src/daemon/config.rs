@@ -108,6 +108,7 @@ pub struct Config {
     pub provider: Provider,
     pub api: Endpoint,
     pub local: Endpoint,
+    /// Empty until the user has chosen one.
     pub search: String,
     /// Claude model, for Claude Code and for the Claude API if that has no model of its own.
     pub model: String,
@@ -157,7 +158,7 @@ impl Default for Config {
             provider: Provider::Api,
             api: Endpoint::new(""),
             local: Endpoint::new(LOCAL_URL),
-            search: "g".into(),
+            search: String::new(),
             model: "haiku".into(),
             deep_model: "sonnet".into(),
             language: "English".into(),
@@ -202,8 +203,8 @@ key = "SUPER + SPACE"
 #   "local"   an AI on this computer, such as Ollama. See [local] below
 provider = "api"
 
-# Default search engine for ? (any name from the ? list)
-search = "g"
+# Default search engine: any name from the ? list, such as "g" or "ddg". While empty, the first search asks
+search = ""
 
 # Claude models: "haiku" is fast, "sonnet" and "opus" are slower and smarter
 model = "haiku"
@@ -401,7 +402,11 @@ fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
             }
             "provider" => item.as_str().and_then(Provider::from_name).map(|p| c.provider = p).is_some(),
             "key" => item.as_str().and_then(hotkey::normalise).map(|k| c.key = k).is_some(),
-            "search" => item.as_str().filter(|s| known_engine(s, &c.engines)).map(|s| c.search = s.into()).is_some(),
+            "search" => item
+                .as_str()
+                .filter(|s| s.is_empty() || known_engine(s, &c.engines))
+                .map(|s| c.search = s.into())
+                .is_some(),
             "model" => parse_model(item).map(|m| c.model = m).is_some(),
             "deep_model" => parse_model(item).map(|m| c.deep_model = m).is_some(),
             "language" => {
@@ -457,6 +462,7 @@ pub fn ensure_file() -> std::io::Result<PathBuf> {
 
 fn display_value(item: Option<&Item>) -> String {
     item.and_then(Item::as_value)
+        .filter(|v| v.as_str() != Some(""))
         .map_or("not set".into(), |v| v.as_str().map_or_else(|| v.clone().decorated("", "").to_string(), String::from))
 }
 
@@ -533,6 +539,14 @@ pub fn update(changes: &[(String, String)]) -> Result<Vec<String>, String> {
     save_changes(changes, false)
 }
 
+/// Saves the default search engine chosen by the user. One that isn't built in comes with its address.
+pub fn set_search_engine(name: &str, url: Option<&str>) -> Result<(), String> {
+    let quoted = |text: &str| Value::from(text).to_string();
+    let mut changes: Vec<_> = url.map(|url| (format!("engines.{name}"), quoted(url))).into_iter().collect();
+    changes.push(("search".into(), quoted(name)));
+    save_changes(&changes, true).map(|_| ())
+}
+
 /// Saves the provider chosen by the user and, for those that have their own, the model.
 pub fn set_provider(provider: Provider, model: Option<&str>) -> Result<(), String> {
     let quoted = |text: &str| Value::from(text).to_string();
@@ -595,7 +609,7 @@ mod tests {
         assert_eq!(new, TEMPLATE.replace("width = 460", "width = 600"));
         let (new, _) = set("width = 400 # mine\n", "width", "500").unwrap();
         assert_eq!(new, "width = 500 # mine\n");
-        assert_eq!(set(TEMPLATE, "search", "ddg").unwrap().1, ["search: g → ddg"]);
+        assert_eq!(set(TEMPLATE, "search", "ddg").unwrap().1, ["search: not set → ddg"]);
         let (new, said) = set("", "keep_chat", "true").unwrap();
         assert_eq!((new.as_str(), said[0].as_str()), ("keep_chat = true\n", "keep_chat: false → true"));
         assert_eq!(set(TEMPLATE, "width", "default").unwrap().1, ["width: 460 → 460"]);

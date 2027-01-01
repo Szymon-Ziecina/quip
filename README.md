@@ -220,7 +220,7 @@ Ask Quip to change them, or type `:config` to open `~/.config/quip/config.toml`.
 |---|---|---|
 | `key` | `"SUPER + SPACE"` | Opens and closes the bar, see [The key](#4-the-key) |
 | `provider` | `"api"` | Who answers, see [Choose the AI](#choose-the-ai) |
-| `search` | `"g"` | Default search engine for `?` |
+| `search` | `""` | Default search engine, for example `"ddg"`. While empty, Quip asks at the first search |
 | `model`, `deep_model` | `"haiku"`, `"sonnet"` | Claude models for normal answers and `:deep`. The sections `[api]` and `[local]` have their own |
 | `language` | `"English"` | Your language, which `:tr` translates into |
 | `keep_chat` | `false` | Keep the conversation for ten minutes after closing |
@@ -231,6 +231,10 @@ Ask Quip to change them, or type `:config` to open `~/.config/quip/config.toml`.
 Colours come from Caelestia's current scheme and follow it live.
 
 ### Search engines
+
+The first search that needs a default engine shows a list in the chat: Google, DuckDuckGo, Bing, Brave Search, Startpage, Ecosia, Qwant, or a custom address. Pick with the arrow keys, a number or a click. The choice is saved as `search`. To choose again, set it to `""`, or ask Quip to "use duckduckgo". Searches that name an engine, like `?yt cats`, don't need a default.
+
+More engines can be added, with `%s` where the words go:
 
 ```toml
 [engines]

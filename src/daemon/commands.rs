@@ -218,6 +218,7 @@ pub fn suggest(mode: Mode, line: &str, context: &Context) -> Vec<Row> {
                 is_warning: false,
             };
             let names = web::engines();
+            let default = Some(web::default_engine()).filter(|name| !name.is_empty());
             let engines = || names.iter().map(|(k, n)| (k.as_str(), n.as_str())).chain([("url", "any address")]);
             if spaced
                 && !rest.is_empty()
@@ -231,7 +232,7 @@ pub fn suggest(mode: Mode, line: &str, context: &Context) -> Vec<Row> {
                     mode,
                     input: line.trim().into(),
                     name: line.trim().into(),
-                    help: web::default_engine(),
+                    help: default.unwrap_or_else(|| "choose an engine".into()),
                     runnable: true,
                     ..Row::default()
                 });

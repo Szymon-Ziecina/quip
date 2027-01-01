@@ -90,6 +90,17 @@ impl App {
         self.pending_confirmation.take();
         self.input_revision.set(self.input_revision.get() + 1);
         let (mode, text) = self.card.input();
+        if self.engine_choice.borrow().is_some() {
+            if mode == Mode::Search {
+                self.update_engine_choice();
+                return;
+            }
+            // Leaving the search mode cancels the choice.
+            self.engine_choice.take();
+            self.card.set_hint(None);
+            self.card.transcript().end_choice("no search engine chosen");
+            self.card.content_changed(false);
+        }
         if mode == Mode::Calc {
             self.card.set_completion(String::new());
             self.calculate(text);
@@ -200,6 +211,9 @@ impl App {
         let (mode, text) = self.card.input();
         let text = text.trim().to_string();
         let row = self.card.selected_row();
+        if self.engine_choice.borrow().is_some() {
+            return self.choose_engine(None);
+        }
         self.draft.take();
         if let (Mode::System | Mode::Control | Mode::Search, Some(row)) = (mode, &row)
             && !row.runnable
@@ -239,10 +253,10 @@ impl App {
                 });
             }
             Mode::Search => {
-                if let Some(link) = web::from_query(&line) {
+                if let Some(target) = web::from_query(&line) {
                     self.add_to_history(mode, &line);
                     self.begin_entry(mode, &line, false);
-                    self.open_link(link);
+                    self.go_to(target);
                 }
             }
             Mode::Calc => match row {
@@ -301,6 +315,110 @@ impl App {
             Err(why) => self.card.transcript().fail(&why),
         }
         self.card.content_changed(false);
+    }
+
+    // --- Default search engine ---
+
+    /// Opens a link or, if the default search engine is needed but not set, asks for it first.
+    pub(super) fn go_to(self: &Rc<Self>, target: Target) {
+        let words = match target {
+            Target::Open(link) => return self.open_link(link),
+            Target::ChooseEngine(words) => words,
+        };
+        let (mode, text) = self.card.input();
+        if !text.trim().is_empty() {
+            self.draft.replace(Some(mode.join(&text)));
+        }
+        self.card.set_input(Mode::Search, "");
+        self.card.set_rows(vec![]);
+        self.card.set_completion(String::new());
+        self.card.set_hint(Some("Number or name"));
+        let mut options: Vec<(&str, &str)> =
+            web::DEFAULT_CHOICES.iter().map(|(_, name, site)| (*name, *site)).collect();
+        options.push(("Custom", "enter an address"));
+        self.card.transcript().offer_choices("Which search engine should I use from now on?", &options, 0);
+        self.card.content_changed(true);
+        self.engine_choice.replace(Some(EngineChoice { words, selected: 0, is_custom: false }));
+    }
+
+    /// Follows the typed text: selects the matching entry of the list, or checks the address of a custom one.
+    fn update_engine_choice(&self) {
+        let text = self.card.input().1.trim().to_string();
+        let transcript = self.card.transcript();
+        let mut choice = self.engine_choice.borrow_mut();
+        let Some(choice) = choice.as_mut() else { return };
+        if choice.is_custom {
+            let checked = web::custom_engine(&text);
+            let note = match &checked {
+                _ if text.is_empty() => "For example `https://example.com/search?q=%s`".into(),
+                Ok((name, _)) => format!("Enter saves it as **{name}**."),
+                Err(why) => format!("Not yet: {why}."),
+            };
+            transcript.offer_choices(
+                &format!("Type the address of its search page, with `%s` where the words go.\n\n{note}"),
+                &[],
+                0,
+            );
+        } else {
+            let typed = text.to_lowercase();
+            // Anything that isn't in the list may be the address of a custom one.
+            choice.selected = if typed.is_empty() {
+                0
+            } else {
+                let number = typed.parse::<usize>().ok().filter(|n| (1..=web::DEFAULT_CHOICES.len()).contains(n));
+                let named =
+                    || web::DEFAULT_CHOICES.iter().position(|(_, name, _)| name.to_lowercase().starts_with(&typed));
+                number.map(|n| n - 1).or_else(named).unwrap_or(web::DEFAULT_CHOICES.len())
+            };
+            transcript.select_choice(choice.selected);
+        }
+        self.card.content_changed(false);
+    }
+
+    pub(super) fn move_engine_choice(&self, by: isize) {
+        if let Some(choice) = self.engine_choice.borrow_mut().as_mut().filter(|choice| !choice.is_custom) {
+            choice.selected = choice.selected.saturating_add_signed(by).min(web::DEFAULT_CHOICES.len());
+            self.card.transcript().select_choice(choice.selected);
+        }
+    }
+
+    /// Saves the selected search engine, or the clicked one, and runs the search that was waiting for it.
+    pub(super) fn choose_engine(self: &Rc<Self>, clicked: Option<usize>) {
+        let Some(EngineChoice { words, selected, is_custom }) = self.engine_choice.take() else { return };
+        let selected = clicked.unwrap_or(selected);
+        let text = self.card.input().1;
+        let (name, url) = if is_custom {
+            match web::custom_engine(&text) {
+                Ok((name, url)) => (name, Some(url)),
+                Err(_) => {
+                    self.engine_choice.replace(Some(EngineChoice { words, selected, is_custom }));
+                    return;
+                }
+            }
+        } else if let Some((key, ..)) = web::DEFAULT_CHOICES.get(selected) {
+            (key.to_string(), None)
+        } else {
+            let address = if text.contains('.') { text } else { String::new() };
+            self.card.set_input(Mode::Search, &address);
+            self.card.set_rows(vec![]);
+            self.card.set_hint(Some("Address with %s"));
+            self.engine_choice.replace(Some(EngineChoice { words, selected, is_custom: true }));
+            self.update_engine_choice();
+            return;
+        };
+        self.card.set_hint(None);
+        self.card.clear();
+        self.card.transcript().end_choice("");
+        if let Err(why) = config::set_search_engine(&name, url.as_deref()) {
+            self.card.transcript().fail(&why);
+            self.card.content_changed(false);
+            return;
+        }
+        let _ = config::load();
+        self.apply_settings();
+        if let Some(link) = web::search(&name, &words) {
+            self.open_link(link);
+        }
     }
 
     /// Adds a new entry to the transcript and clears the input.

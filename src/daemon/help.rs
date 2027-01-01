@@ -129,6 +129,7 @@ pub fn system_prompt() -> String {
     out += "\nYour settings, for @set, with their present values:\n";
     let now = |key: &str| match key {
         "key" => c.key.clone(),
+        "search" if c.search.is_empty() => "(not chosen: the user picks one from a list at the first search)".into(),
         "search" => c.search.clone(),
         "model" => c.model.clone(),
         "deep_model" => c.deep_model.clone(),
