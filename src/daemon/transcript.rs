@@ -1,4 +1,5 @@
 //! The conversation above the input: questions, answers and footers.
+use crate::card::has_icon_font;
 use crate::markdown::{self, Block, Run};
 use crate::theme::Theme;
 use crate::web;
@@ -193,7 +194,12 @@ impl RenderedBlock {
             BlockKind::Code => {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 row.add_css_class("code");
-                let copy = gtk4::Button::builder().label("content_copy").focusable(false).build();
+                let icons = has_icon_font(&row.pango_context());
+                let (copy_label, done_label) = if icons { ("content_copy", "check") } else { ("Copy", "Copied") };
+                let copy = gtk4::Button::builder().label(copy_label).focusable(false).build();
+                if icons {
+                    copy.add_css_class("icon");
+                }
                 copy.set_valign(gtk4::Align::Start);
                 copy.set_tooltip_text(Some("Copy"));
                 copy.connect_clicked(glib::clone!(
@@ -201,13 +207,13 @@ impl RenderedBlock {
                     text,
                     move |b| {
                         b.clipboard().set_text(&text.text());
-                        b.set_label("check");
+                        b.set_label(done_label);
                         glib::timeout_add_local_once(
                             Duration::from_millis(1600),
                             glib::clone!(
                                 #[weak]
                                 b,
-                                move || b.set_label("content_copy")
+                                move || b.set_label(copy_label)
                             ),
                         );
                     }

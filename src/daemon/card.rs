@@ -41,6 +41,8 @@ const ROW_HEIGHT: f64 = 34.0;
 const MAX_VISIBLE_ROWS: usize = 8;
 const LIST_TOP: f64 = 10.0;
 const FONT: &str = "JetBrainsMono Nerd Font";
+/// Draws the names of icons as icons. Comes with Caelestia, but is missing on many other systems.
+const ICON_FONT: &str = "Material Symbols Rounded";
 /// Used to measure the maximum input height of six lines. Longer input scrolls.
 const MAX_INPUT_LINES: &str = "0\n0\n0\n0\n0\n0";
 /// Overall timing of the staggered row entrance.
@@ -357,10 +359,13 @@ mod imp {
             self.draw_prompt(snap, &theme, left + PROMPT_X as f32, first, now);
             self.draw_input(snap, &theme, left + TEXT_X as f32, first, now);
             if self.pinned.get() {
-                let icon = self.layout("keep");
-                let mut font = pango::FontDescription::from_string("Material Symbols Rounded");
-                font.set_absolute_size(17.0 * pango::SCALE as f64);
-                icon.set_font_description(Some(&font));
+                let icons = has_icon_font(&self.obj().pango_context());
+                let icon = self.layout(if icons { "keep" } else { "●" });
+                if icons {
+                    let mut font = pango::FontDescription::from_string(ICON_FONT);
+                    font.set_absolute_size(17.0 * pango::SCALE as f64);
+                    icon.set_font_description(Some(&font));
+                }
                 let (w, h) = icon.pixel_size();
                 snap.save();
                 let (x, y) = (left + (width() - 14 - w) as f32, bottom - (BAR_HEIGHT + h) as f32 / 2.0);
@@ -1163,6 +1168,12 @@ impl Card {
     }
 }
 
+/// Whether icons can be drawn. Without the font, their names would show as words.
+pub fn has_icon_font(context: &pango::Context) -> bool {
+    thread_local!(static FOUND: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() });
+    FOUND.with(|found| *found.get_or_init(|| context.list_families().iter().any(|f| f.name() == ICON_FONT)))
+}
+
 /// Styles for the parts drawn by GTK.
 pub fn css(t: &Theme) -> String {
     format!(
@@ -1191,7 +1202,8 @@ pub fn css(t: &Theme) -> String {
             min-width: 0; min-height: 0; border-radius: 99px; transition: background 150ms;
         }}
         window.quip .code button:hover {{ background: {selected}; }}
-        window.quip .code button label {{ font-family: \"Material Symbols Rounded\"; font-size: 17px; color: {quiet}; }}
+        window.quip .code button label {{ font-size: {small}px; color: {quiet}; }}
+        window.quip .code button.icon label {{ font-family: \"{ICON_FONT}\"; font-size: 17px; }}
         window.quip .code button:hover label {{ color: {accent}; }}",
         size = font_size(),
         small = small_size(),
