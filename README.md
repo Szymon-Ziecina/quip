@@ -8,7 +8,7 @@ A tiny AI bar for Hyprland. Press a key, type one line, press Enter. Quip answer
 - **Answers and actions.** "Why is the sky blue?" gets an answer. "Find me a video about brake pads" opens the search in your browser.
 - **Commands with suggestions.** Volume, screenshots, apps, web searches, a calculator and a shell, with typo-tolerant completion.
 - **Adjusts itself.** Ask it to "make the bar wider", "use duckduckgo" or "open with ctrl alt q".
-- **Your choice of AI.** Claude Code with your existing login, your own API key (Claude, OpenAI and compatible services), or a local AI such as Ollama.
+- **Your choice of AI.** Your own API key (Claude, OpenAI and compatible services), Claude Code with its login, or a local AI such as Ollama.
 
 Written in Rust with GTK 4 and gtk4-layer-shell.
 
@@ -31,7 +31,7 @@ Quip is developed and tested on Arch-based Linux (CachyOS) with Hyprland 0.57 an
 - glibc 2.39 or newer, also for the download only
 - GTK 4.18 or newer
 - gtk4-layer-shell (tested with 1.3)
-- One of the AIs [below](#choose-the-ai). Without any, everything but the answers still works
+- An API key or one of the other AIs [below](#choose-the-ai). Without any, everything but the answers still works
 
 This rules out the ready-made download on Ubuntu 24.04, Debian 12 and older: their GTK is too old.
 
@@ -79,7 +79,7 @@ install -Dm755 -t ~/.local/bin target/release/quip target/release/quip-daemon
 
 Keep the two programs in the same folder: `quip` is the small one your key runs, and it starts `quip-daemon`, which is the window.
 
-**Updating:** install the new version the same way, then run `~/.local/bin/quip quit` and `~/.local/bin/quip show`. Coming from 0.1, you can remove your own line that binds Super + Space.
+**Updating:** install the new version the same way, then run `~/.local/bin/quip quit` and `~/.local/bin/quip show`. Coming from 0.1, you can remove your own line that binds Super + Space. Coming from 0.2 or older, type `:ai claude` if you use Claude Code: an API key is now the default. The choices `anthropic` and `openai` are replaced by `api`, and `[openai]` by `[api]`.
 
 ### 3. Start at login
 
@@ -113,32 +113,46 @@ This is tested with a Lua config only. If the key does nothing with `hyprland.co
 
 ### Choose the AI
 
-Type one of these into the bar. The choice is remembered.
+Until an AI is set up, Quip shows these steps when it opens. Everything that doesn't need an AI works without it.
+
+**With an API key (the default):**
+
+1. Type `:config` and fill in the address of the service and the exact name of a model, then save:
+
+   ```toml
+   [api]
+   url = "https://api.anthropic.com/v1"
+   model = "haiku"
+   ```
+
+2. Copy your API key from the service's website and type `:key` into the bar.
+
+| Service | `url` | `model` |
+|---|---|---|
+| Claude | `https://api.anthropic.com/v1` | `haiku`, `sonnet`, `opus` or a full name |
+| OpenAI | `https://api.openai.com/v1` | Exact name |
+| OpenRouter | `https://openrouter.ai/api/v1` | Exact name, like `vendor/model` |
+| Any other "OpenAI-compatible" service | See its documentation | Exact name |
+
+`:key` takes the key from the clipboard, so it never shows on the screen, and stores it in `~/.local/share/quip/`, readable only by you. Each address has its own key, so a key is never sent to another service. `:key delete` removes it. If you use a clipboard history, delete the key there too. Without a saved key, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is used for Claude or OpenAI if it is set where Quip starts.
+
+**Without a key,** type one of these into the bar. The choice is remembered, and `:ai api` goes back.
 
 | Command | Who answers | You need |
 |---|---|---|
-| `:ai claude` | Claude Code with its login. The default. Counts towards your plan's limits | [Claude Code](https://code.claude.com/docs), logged in: `claude` has to work in your terminal |
-| `:ai anthropic` | Claude, billed per use | An API key from the [Claude Console](https://platform.claude.com) |
-| `:ai openai MODEL` | OpenAI, or a compatible service | Its API key and the exact name of a model |
+| `:ai claude` | Claude Code with its login. Counts towards your plan's limits | [Claude Code](https://code.claude.com/docs), logged in: `claude` has to work in your terminal |
 | `:ai local` | An AI on your computer | [Ollama](https://ollama.com), LM Studio, llama.cpp or another server with an OpenAI-compatible interface, running and with a model |
 
-**API key:** after choosing, copy the key and type `:key`. Quip takes it from the clipboard, so it never shows on the screen, and stores it in `~/.local/share/quip/`, readable only by you. `:key delete` removes it. If you use a clipboard history, delete the key there too. Without a saved key, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is used if it is set where Quip starts.
-
-**Local AI:** the first installed model answers unless you name one: `:ai local llama3.2`. Quip's instructions take about 2,000 tokens, so give the model a context of at least 8,000. Small models follow them less reliably, for example when opening pages.
-
-**Another address,** in the settings:
+**Local AI:** the first installed model answers unless you name one: `:ai local llama3.2`. Quip's instructions take about 2,000 tokens, so give the model a context of at least 8,000. Small models follow them less reliably, for example when opening pages. For servers other than Ollama, set the address:
 
 ```toml
-[openai]
-url = "https://openrouter.ai/api/v1"
-
 [local]
 url = "http://localhost:1234/v1"   # LM Studio
 ```
 
-**Tested so far:** `claude` is in daily use. The other three were tested against a stand-in server or for their error messages, not yet with a real account or model. Reports are welcome.
+**Tested so far:** `claude` is in daily use. The other two were tested against a stand-in server and for their error messages, not yet with a real account or model. Reports are welcome.
 
-`:web` needs Claude, through either `claude` or `anthropic`.
+`:web` needs Claude, through an API key or Claude Code.
 
 ### Animations
 
@@ -205,9 +219,9 @@ Ask Quip to change them, or type `:config` to open `~/.config/quip/config.toml`.
 | Setting | Default | |
 |---|---|---|
 | `key` | `"SUPER + SPACE"` | Opens and closes the bar, see [The key](#4-the-key) |
-| `provider` | `"claude"` | Who answers, see [Choose the AI](#choose-the-ai) |
+| `provider` | `"api"` | Who answers, see [Choose the AI](#choose-the-ai) |
 | `search` | `"g"` | Default search engine for `?` |
-| `model`, `deep_model` | `"haiku"`, `"sonnet"` | Claude models for normal answers and `:deep`. The sections `[openai]` and `[local]` have their own |
+| `model`, `deep_model` | `"haiku"`, `"sonnet"` | Claude models for normal answers and `:deep`. The sections `[api]` and `[local]` have their own |
 | `language` | `"English"` | Your language, which `:tr` translates into |
 | `keep_chat` | `false` | Keep the conversation for ten minutes after closing |
 | `width`, `margin` | `460`, `26` | Size and distance to the screen edges, in pixels |
@@ -249,7 +263,7 @@ Commands are started directly, not through a shell. For security, the AI can't a
 
 ## Privacy and safety
 
-- Questions go only to the AI you chose: Anthropic, OpenAI or the address in the settings. With a local AI they stay on your computer. After switching, the new AI doesn't see the earlier conversation. Clipboard text is sent only with `:sum` and `:clip`.
+- Questions go only to the AI you chose: the address in the settings, or Anthropic with Claude Code. With a local AI they stay on your computer. After switching, the new AI doesn't see the earlier conversation. Clipboard text is sent only with `:sum` and `:clip`.
 - The AI has no access to your files or programs, and can't run `/` or `$` commands. It can only answer, open `http(s)` pages, start a search and change settings, each checked by Quip first. It can't choose which AI answers, change addresses or see API keys. With `:web` it can also search the web.
 - The last 200 questions are kept in `~/.local/state/quip/history`, readable only by you. Answers aren't stored.
 

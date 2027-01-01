@@ -2,8 +2,9 @@
 use crate::assistant::{Assistant, Event, Profile};
 use crate::card::{self, Card};
 use crate::commands::Context;
-use crate::config::{self, Provider};
+use crate::config;
 use crate::focus_grab::FocusGrab;
+use crate::help;
 use crate::history;
 use crate::hotkey;
 use crate::ipc;
@@ -63,7 +64,7 @@ struct App {
     secondary_assistant: RefCell<Option<Rc<Assistant>>>,
     conversation: RefCell<Vec<Turn>>,
     /// Who the conversation is with.
-    conversation_provider: Cell<Provider>,
+    conversation_recipient: RefCell<String>,
     last_request: RefCell<Option<Request>>,
     context: RefCell<Context>,
     /// Current position while browsing the history.
@@ -163,7 +164,7 @@ impl App {
             assistant: Self::assistant(me, Profile::Normal),
             secondary_assistant: RefCell::default(),
             conversation: RefCell::default(),
-            conversation_provider: Cell::new(config::get().provider),
+            conversation_recipient: RefCell::new(config::get().recipient()),
             last_request: RefCell::default(),
             context: RefCell::new(Context { history: history::load(), ..Context::default() }),
             history_position: Cell::default(),
@@ -271,7 +272,7 @@ impl App {
                     if was != now {
                         app.apply_settings();
                     }
-                    if was.provider != now.provider && !app.is_busy() {
+                    if was.recipient() != now.recipient() && !app.is_busy() {
                         // The next AI must not receive what was said to the previous one.
                         app.new_conversation();
                     }
@@ -478,6 +479,10 @@ impl App {
             self.card.transcript().begin(Mode::Control.symbol(), "config", false);
             self.card.transcript().fail(&why);
             self.card.content_changed(true);
+        } else if let Some(instructions) = help::setup_instructions()
+            && self.card.transcript().last_answer().is_none()
+        {
+            self.show_instructions("setup", &instructions);
         }
         self.prepare();
         self.context.borrow_mut().apps.clear(); // refreshed on demand, in case apps were installed

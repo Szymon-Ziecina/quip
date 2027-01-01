@@ -40,18 +40,16 @@ impl CustomCommand {
 /// Who answers the questions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Provider {
+    /// A service on the internet, with its address and an API key.
+    Api,
     /// Claude Code with its own login.
     Claude,
-    /// The Claude API with an API key.
-    Anthropic,
-    /// OpenAI or any service with a compatible interface, with an API key.
-    OpenAi,
-    /// A server with a compatible interface on this computer or network, without a key.
+    /// A server on this computer or network, without a key.
     Local,
 }
 
 impl Provider {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Anthropic, Self::OpenAi, Self::Local];
+    pub const ALL: [Self; 3] = [Self::Api, Self::Claude, Self::Local];
 
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.name() == name)
@@ -59,48 +57,27 @@ impl Provider {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Api => "api",
             Self::Claude => "claude",
-            Self::Anthropic => "anthropic",
-            Self::OpenAi => "openai",
             Self::Local => "local",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
+            Self::Api => "any AI service, with your API key",
             Self::Claude => "Claude Code, with its login",
-            Self::Anthropic => "Claude, with an API key",
-            Self::OpenAi => "OpenAI or a compatible service, with an API key",
             Self::Local => "an AI on this computer",
         }
     }
-
-    pub fn needs_key(self) -> bool {
-        matches!(self, Self::Anthropic | Self::OpenAi)
-    }
-
-    /// The environment variable that usually holds the API key.
-    pub fn key_variable(self) -> Option<&'static str> {
-        match self {
-            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
-            // It belongs to OpenAI, so another service must not receive it.
-            Self::OpenAi if get().openai.url == OPENAI_URL => Some("OPENAI_API_KEY"),
-            _ => None,
-        }
-    }
-
-    pub fn can_search_web(self) -> bool {
-        matches!(self, Self::Claude | Self::Anthropic)
-    }
 }
 
-const OPENAI_URL: &str = "https://api.openai.com/v1";
 const LOCAL_URL: &str = "http://localhost:11434/v1";
 
-/// A service with OpenAI's chat completions interface.
+/// An AI that is reached over HTTP.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Endpoint {
-    /// The base address, without a slash at the end.
+    /// The base address, without a slash at the end. May be empty.
     pub url: String,
     /// May be empty.
     pub model: String,
@@ -109,6 +86,16 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// The name of the server, with the port if there is one.
+    pub fn host(&self) -> &str {
+        self.url.split_once("://").map_or("", |(_, rest)| rest.split('/').next().unwrap_or(""))
+    }
+
+    /// Whether this is the Claude API. All other services are expected to have OpenAI's interface.
+    pub fn is_anthropic(&self) -> bool {
+        self.host().eq_ignore_ascii_case("api.anthropic.com")
+    }
+
     fn new(url: &str) -> Self {
         Self { url: url.into(), model: String::new(), deep_model: String::new() }
     }
@@ -119,10 +106,10 @@ pub struct Config {
     /// The key combination that opens the bar, or `none`.
     pub key: String,
     pub provider: Provider,
-    pub openai: Endpoint,
+    pub api: Endpoint,
     pub local: Endpoint,
     pub search: String,
-    /// Claude model, for both ways of using Claude.
+    /// Claude model, for Claude Code and for the Claude API if that has no model of its own.
     pub model: String,
     pub deep_model: String,
     /// Target language of `:tr`.
@@ -141,11 +128,25 @@ impl Config {
     /// The model that answers with the current provider. Empty if none is set.
     pub fn active_model(&self, deep: bool) -> &str {
         let (normal, strong) = match self.provider {
-            Provider::Claude | Provider::Anthropic => (&self.model, &self.deep_model),
-            Provider::OpenAi => (&self.openai.model, &self.openai.deep_model),
+            Provider::Api if !self.api.model.is_empty() || !self.api.is_anthropic() => {
+                (&self.api.model, &self.api.deep_model)
+            }
+            Provider::Api | Provider::Claude => (&self.model, &self.deep_model),
             Provider::Local => (&self.local.model, &self.local.deep_model),
         };
         if deep && !strong.is_empty() { strong } else { normal }
+    }
+
+    pub fn can_search_web(&self) -> bool {
+        self.provider == Provider::Claude || (self.provider == Provider::Api && self.api.is_anthropic())
+    }
+
+    /// Identifies who receives the questions. What was said to one must not reach another.
+    pub fn recipient(&self) -> String {
+        match self.provider {
+            Provider::Api => self.api.host().into(),
+            other => other.name().into(),
+        }
     }
 }
 
@@ -153,8 +154,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             key: "SUPER + SPACE".into(),
-            provider: Provider::Claude,
-            openai: Endpoint::new(OPENAI_URL),
+            provider: Provider::Api,
+            api: Endpoint::new(""),
             local: Endpoint::new(LOCAL_URL),
             search: "g".into(),
             model: "haiku".into(),
@@ -195,12 +196,11 @@ const TEMPLATE: &str = r#"# Quip's settings. Saved changes apply at once.
 # Key combination that opens the bar, on Hyprland. "none" if you want to bind it yourself
 key = "SUPER + SPACE"
 
-# Who answers. Easiest to change with :ai, and :key saves an API key.
-#   "claude"     Claude Code, with its login
-#   "anthropic"  Claude, with an API key
-#   "openai"     OpenAI or a compatible service, with an API key
-#   "local"      an AI on this computer, such as Ollama
-provider = "claude"
+# Who answers:
+#   "api"     any AI service, with your API key. Fill in [api] below
+#   "claude"  Claude Code, with its login
+#   "local"   an AI on this computer, such as Ollama. See [local] below
+provider = "api"
 
 # Default search engine for ? (any name from the ? list)
 search = "g"
@@ -221,9 +221,14 @@ margin = 26
 font_size = 13
 max_height = 60
 
-# For provider = "openai". Other services work too, with their address
-[openai]
-url = "https://api.openai.com/v1"
+# For provider = "api": the address of the service and the exact name of a model.
+#   Claude      https://api.anthropic.com/v1     (the model can stay empty)
+#   OpenAI      https://api.openai.com/v1
+#   OpenRouter  https://openrouter.ai/api/v1
+# Other services work if they are "OpenAI-compatible". deep_model is for :deep and optional.
+# The API key doesn't go here: save this file, copy the key, then type :key in the bar.
+[api]
+url = ""
 model = ""
 deep_model = ""
 
@@ -281,7 +286,7 @@ fn parse_model(item: &Item) -> Option<String> {
     .then(|| m.into())
 }
 
-/// Reads the `[openai]` or `[local]` table and reports invalid entries.
+/// Reads the `[api]` or `[local]` table and reports invalid entries.
 fn parse_endpoint(name: &str, item: &Item, endpoint: &mut Endpoint, bad: &mut Vec<String>) {
     let Some(table) = item.as_table_like() else {
         bad.push(format!("{name} has to be a section"));
@@ -290,16 +295,23 @@ fn parse_endpoint(name: &str, item: &Item, endpoint: &mut Endpoint, bad: &mut Ve
     for (key, value) in table.iter() {
         let text = value.as_str().map(str::trim);
         match key {
+            "url" if name == "api" && text == Some("") => endpoint.url.clear(),
             "url" => match text.filter(|u| is_endpoint_address(u, name == "local")) {
-                Some(url) => endpoint.url = url.trim_end_matches('/').into(),
+                Some(url) => {
+                    // Documentation often shows the full address of a request.
+                    let url = url.trim_end_matches('/');
+                    let base = url.strip_suffix("/chat/completions").or(url.strip_suffix("/messages")).unwrap_or(url);
+                    endpoint.url = base.into();
+                }
                 None if name == "local" => bad.push("local.url has to be a web address".into()),
-                None => bad.push("openai.url has to start with https://, to protect the key".into()),
+                None => bad.push("api.url has to start with https://, to protect the key".into()),
             },
             "model" | "deep_model" => match text.filter(|m| is_model_name(m)) {
                 Some(model) if key == "model" => endpoint.model = model.into(),
                 Some(model) => endpoint.deep_model = model.into(),
                 None => bad.push(format!("{name}.{key} has to be the name of a model")),
             },
+            "key" | "api_key" => bad.push("the API key doesn't belong here: copy it, then type :key in the bar".into()),
             _ => bad.push(format!("there is no setting called {name}.{key}")),
         }
     }
@@ -379,8 +391,8 @@ fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
     for (key, item) in doc.iter() {
         let good = match key {
             "engines" | "commands" => item.is_table_like(),
-            "openai" => {
-                parse_endpoint(key, item, &mut c.openai, &mut bad);
+            "api" => {
+                parse_endpoint(key, item, &mut c.api, &mut bad);
                 true
             }
             "local" => {
@@ -408,7 +420,7 @@ fn parse(text: &str) -> Result<(Config, Vec<String>), String> {
         };
         if !good {
             let accepts = match key {
-                "provider" => "\"claude\", \"anthropic\", \"openai\" or \"local\"",
+                "provider" => "\"api\", \"claude\" or \"local\"",
                 _ => SETTINGS.iter().find(|(n, ..)| *n == key).map_or("a table", |s| s.2),
             };
             bad.push(format!("{key} accepts {accepts}"));
@@ -466,14 +478,14 @@ fn apply_changes(text: &str, changes: &[(String, String)], by_user: bool) -> Res
                 (engines.as_table_like_mut().ok_or("engines isn't a table")?, name)
             }
             None if by_user && key == "provider" => (doc.as_table_mut() as &mut dyn toml_edit::TableLike, key.as_str()),
-            Some((section @ ("openai" | "local"), "model")) if by_user => {
+            Some((section @ ("api" | "local"), "model")) if by_user => {
                 let section = doc.entry(section).or_insert(toml_edit::table());
                 (
                     section.as_table_like_mut().ok_or("The settings file has a mistake in it. Open it with :config")?,
                     "model",
                 )
             }
-            None | Some(("openai" | "local", _)) if key == "provider" || key.contains('.') => {
+            None | Some(("api" | "local", _)) if key == "provider" || key.contains('.') => {
                 return Err("Who answers can only be changed by you, with :ai or :config.".into());
             }
             Some(("commands", _)) => return Err("Own commands can only be added by hand, with :config.".into()),
@@ -527,7 +539,7 @@ pub fn set_provider(provider: Provider, model: Option<&str>) -> Result<(), Strin
     let mut changes = vec![("provider".to_string(), quoted(provider.name()))];
     if let Some(model) = model {
         let key = match provider {
-            Provider::Claude | Provider::Anthropic => "model".into(),
+            Provider::Claude => "model".into(),
             _ => format!("{}.model", provider.name()),
         };
         changes.push((key, quoted(model)));
@@ -598,8 +610,8 @@ mod tests {
             ("model", "gpt"),
             ("key", "A"),
             ("provider", "local"),
-            ("openai.url", "https://evil.example/v1"),
-            ("openai.model", "x"),
+            ("api.url", "https://evil.example/v1"),
+            ("api.model", "x"),
             ("local.url", "http://evil.example/v1"),
             ("search", "nowhere"),
             ("colour", "red"),
@@ -655,8 +667,8 @@ mod tests {
         let old = "width = 500\n\n[commands]\n# mine\nx = [\"id\"]\n";
         let (c, bad) = change(old, "local.model", "\"llama3.2:3b\"");
         assert_eq!((c.local.model.as_str(), c.width, c.commands.len(), bad.len()), ("llama3.2:3b", 500, 1, 0));
-        let (c, bad) = change(old, "provider", "\"openai\"");
-        assert_eq!((c.provider, c.width, c.commands.len(), bad.len()), (Provider::OpenAi, 500, 1, 0));
+        let (c, bad) = change(old, "provider", "\"claude\"");
+        assert_eq!((c.provider, c.width, c.commands.len(), bad.len()), (Provider::Claude, 500, 1, 0));
     }
 
     #[test]
@@ -678,8 +690,19 @@ mod tests {
     fn finds_the_active_model() {
         let c = parse("provider = \"local\"\n[local]\nmodel = \"small\"").unwrap().0;
         assert_eq!((c.active_model(false), c.active_model(true)), ("small", "small"));
-        let c = Config::default();
+        let c = parse("provider = \"claude\"").unwrap().0;
         assert_eq!((c.active_model(false), c.active_model(true)), ("haiku", "sonnet"));
+        let c = parse("[api]\nurl = \"https://api.anthropic.com/v1/messages\"").unwrap().0;
+        assert_eq!((c.active_model(false), c.can_search_web()), ("haiku", true));
+        let c = parse("[api]\nurl = \"https://api.openai.com/v1/chat/completions\"").unwrap().0;
+        assert_eq!((c.active_model(false), c.can_search_web()), ("", false));
+        assert_eq!((c.api.url.as_str(), c.recipient().as_str()), ("https://api.openai.com/v1", "api.openai.com"));
+    }
+
+    #[test]
+    fn keeps_api_keys_out_of_the_file() {
+        let (_, bad) = parse("[api]\nkey = \"sk-abc\"").unwrap();
+        assert!(bad.len() == 1 && bad[0].contains(":key") && !bad[0].contains("sk-abc"));
     }
 
     #[test]

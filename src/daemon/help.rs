@@ -1,6 +1,7 @@
 //! The built-in guide and the assistant's system prompt.
 //!
 //! Command and setting descriptions are generated from the same tables the application uses.
+use crate::api_key;
 use crate::commands::COMMANDS;
 use crate::config::{self, Provider, SETTINGS};
 use crate::mode::Mode;
@@ -50,9 +51,57 @@ I'm Quip. Type something and press Enter. The first character decides what happe
 
 **My settings:** just ask, like \"make the bar wider\" or \"open with ctrl alt q\", or type `:config`.
 
-**Who answers:** `:ai` switches between Claude, your own API key and a local AI.
+**Who answers:** `:ai` switches between a service with your API key, Claude Code and a local AI.
 
 **Find a command:** type `:help` and a word, like `:help screen`. With only a space after it, you get all of them.
+";
+
+/// Explains how to set up an AI, if the chosen one can't be used yet.
+pub fn setup_instructions() -> Option<String> {
+    let c = config::get();
+    if c.provider != Provider::Api {
+        return None;
+    }
+    let has_url = !c.api.url.is_empty();
+    describe_missing(has_url, !has_url || !c.active_model(false).is_empty(), has_url && api_key::load(&c.api).is_some())
+}
+
+fn describe_missing(has_url: bool, has_model: bool, has_key: bool) -> Option<String> {
+    let mut steps = Vec::new();
+    if !has_url {
+        steps.push("Type `:config` and fill in the part below with your service and model, then save.");
+    } else if !has_model {
+        steps.push("Type `:config` and fill in `model` under `[api]`: the exact name from your service. Then save.");
+    }
+    if !has_key {
+        steps.push("Copy your API key from the service's website, then type `:key` here. I never show it.");
+    }
+    if steps.is_empty() {
+        return None;
+    }
+    let list: String = steps.iter().enumerate().map(|(i, step)| format!("{}. {step}\n", i + 1)).collect();
+    let title = if steps.len() == 1 {
+        "**Almost there.** One step is left before I can answer:"
+    } else {
+        "**I need an AI before I can answer.** To set it up:"
+    };
+    let example = if has_url { "" } else { SETUP_EXAMPLE };
+    Some(format!(
+        "{title}\n\n{list}\n{example}\
+         **No API key?** Type `:ai claude` to use Claude Code, or `:ai local` for an AI on this computer.\n\n\
+         Everything else already works. Type `help` to see it."
+    ))
+}
+
+const SETUP_EXAMPLE: &str = "\
+```
+[api]
+url = \"https://api.anthropic.com/v1\"
+model = \"haiku\"
+```
+
+This is for Claude. For OpenAI, the address is `https://api.openai.com/v1`. Other OpenAI-compatible services work too.
+
 ";
 
 /// Combines the base prompt with a description of all commands and current settings.
@@ -98,7 +147,7 @@ pub fn system_prompt() -> String {
     let _ = writeln!(
         out,
         "You answer through: {} ({model}). You can't change this with @set. The user can, with `:ai` and a name:",
-        c.provider.description()
+        if c.provider == Provider::Api { c.api.host() } else { c.provider.description() }
     );
     for provider in Provider::ALL {
         let _ = writeln!(out, "- `:ai {}`: {}", provider.name(), provider.description());
@@ -114,6 +163,17 @@ pub fn system_prompt() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explains_only_what_is_missing() {
+        let text = |url, model, key| super::describe_missing(url, model, key).unwrap_or_default();
+        let all = text(false, true, false);
+        assert!(all.contains("1. Type `:config`") && all.contains("2. Copy your API key"));
+        assert!(text(true, true, false).contains("1. Copy your API key"));
+        let model = text(true, false, true);
+        assert!(model.contains("exact name") && !model.contains("Copy"));
+        assert_eq!(text(true, true, true), "");
+    }
+
     #[test]
     fn covers_everything() {
         let p = super::system_prompt();

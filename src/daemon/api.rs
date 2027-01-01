@@ -3,7 +3,7 @@
 //! `curl` does the transfer. Everything is passed on its standard input, so that the API key never appears in the
 //! process list.
 use crate::assistant::{Event, OFFLINE, Profile};
-use crate::config::{Endpoint, Provider};
+use crate::config::{Config, Endpoint, Provider};
 use serde_json::{Value, json};
 
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -11,6 +11,26 @@ const ANTHROPIC_VERSION: &str = "2026-10-21";
 /// Marks the line that `curl` prints after a transfer, followed by the HTTP status and its own exit code.
 const STATUS_MARK: &str = "quip-transfer-status";
 const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// How to talk to an AI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Service {
+    Anthropic,
+    /// A service with OpenAI's interface.
+    Compatible,
+    /// The same on this computer, without a key.
+    Local,
+}
+
+impl Service {
+    pub fn of(config: &Config) -> Self {
+        match config.provider {
+            Provider::Local => Self::Local,
+            _ if config.api.is_anthropic() => Self::Anthropic,
+            _ => Self::Compatible,
+        }
+    }
+}
 
 pub struct Request {
     url: String,
@@ -129,15 +149,15 @@ pub fn parse_status(line: &str) -> Option<Status> {
 
 /// Turns the lines of a reply into events.
 pub struct Reply {
-    provider: Provider,
+    service: Service,
     /// Output that isn't part of the event stream: usually the description of an error.
     pub body: String,
     has_text: bool,
 }
 
 impl Reply {
-    pub fn new(provider: Provider) -> Self {
-        Self { provider, body: String::new(), has_text: false }
+    pub fn new(service: Service) -> Self {
+        Self { service, body: String::new(), has_text: false }
     }
 
     /// Processes one line. [`Event::Done`] and [`Event::Failed`] are final: later lines should be ignored.
@@ -161,7 +181,7 @@ impl Reply {
             let status = if v["error"]["type"] == "overloaded_error" { 529 } else { 0 };
             return Some(Event::Failed(self.describe_error(status, data)));
         }
-        let event = if self.provider == Provider::Anthropic {
+        let event = if self.service == Service::Anthropic {
             self.read_anthropic(&v)?
         } else {
             Event::Text(v["choices"][0]["delta"]["content"].as_str().filter(|t| !t.is_empty())?.into())
@@ -207,7 +227,7 @@ impl Reply {
     }
 
     pub fn unreachable(&self) -> String {
-        if self.provider == Provider::Local {
+        if self.service == Service::Local {
             "Can't reach the local AI. Start it (for Ollama: ollama serve) or check the address with :config.".into()
         } else {
             OFFLINE.into()
@@ -222,7 +242,7 @@ impl Reply {
         let detail: String = detail.chars().take(200).collect();
         match status {
             // The detail may repeat parts of the key.
-            401 | 403 if self.provider != Provider::Local => {
+            401 | 403 if self.service != Service::Local => {
                 "The API key isn't accepted. Copy a valid one and type :key to save it.".into()
             }
             402 => format!("The account has no credit left: {detail}"),
@@ -237,8 +257,8 @@ impl Reply {
 mod tests {
     use super::*;
 
-    fn read(provider: Provider, lines: &[&str]) -> Vec<Event> {
-        let mut reply = Reply::new(provider);
+    fn read(service: Service, lines: &[&str]) -> Vec<Event> {
+        let mut reply = Reply::new(service);
         lines.iter().filter_map(|l| reply.read(l)).collect()
     }
 
@@ -249,7 +269,7 @@ mod tests {
     #[test]
     fn reads_claude() {
         let events = read(
-            Provider::Anthropic,
+            Service::Anthropic,
             &[
                 "event: message_start",
                 r#"data: {"type":"message_start","message":{}}"#,
@@ -264,7 +284,7 @@ mod tests {
         );
         assert_eq!(events, [text("Let me look"), Event::Searching, text("Hi"), Event::Done]);
         let refusal =
-            read(Provider::Anthropic, &[r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}"#]);
+            read(Service::Anthropic, &[r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}"#]);
         assert!(matches!(&refusal[..], [Event::Failed(why)] if why.contains("declined")));
     }
 
@@ -272,30 +292,30 @@ mod tests {
     fn reads_openai() {
         let hi = r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#;
         let thinking = r#"data: {"choices":[{"delta":{"content":"","reasoning":"hm"}}]}"#;
-        assert_eq!(read(Provider::OpenAi, &[thinking, hi, "", "data: [DONE]"]), [text("Hi"), Event::Done]);
+        assert_eq!(read(Service::Compatible, &[thinking, hi, "", "data: [DONE]"]), [text("Hi"), Event::Done]);
         // Some servers end the stream without a marker.
-        assert_eq!(read(Provider::Local, &[hi, "quip-transfer-status 200 0"]), [text("Hi"), Event::Done]);
-        assert!(matches!(&read(Provider::Local, &["data: [DONE]"])[..], [Event::Failed(_)]));
+        assert_eq!(read(Service::Local, &[hi, "quip-transfer-status 200 0"]), [text("Hi"), Event::Done]);
+        assert!(matches!(&read(Service::Local, &["data: [DONE]"])[..], [Event::Failed(_)]));
     }
 
     #[test]
     fn explains_errors() {
-        let failure = |provider, lines: &[&str]| match read(provider, lines).pop() {
+        let failure = |service, lines: &[&str]| match read(service, lines).pop() {
             Some(Event::Failed(why)) => why,
             other => panic!("{other:?}"),
         };
         let body = "{\n\"error\": {\"message\": \"Incorrect API key provided: sk-abc\"}\n}";
         let lines: Vec<&str> = body.lines().chain(["quip-transfer-status 401 0"]).collect();
-        let why = failure(Provider::OpenAi, &lines);
+        let why = failure(Service::Compatible, &lines);
         assert!(why.contains(":key") && !why.contains("sk-abc"));
         let missing = [r#"{"error":{"message":"model 'x' not found"}}"#, "quip-transfer-status 404 0"];
-        assert!(failure(Provider::Local, &missing).contains("model 'x' not found"));
-        assert!(failure(Provider::Local, &["quip-transfer-status 000 7"]).contains("ollama serve"));
-        assert_eq!(failure(Provider::Anthropic, &["quip-transfer-status 000 6"]), OFFLINE);
+        assert!(failure(Service::Local, &missing).contains("model 'x' not found"));
+        assert!(failure(Service::Local, &["quip-transfer-status 000 7"]).contains("ollama serve"));
+        assert_eq!(failure(Service::Anthropic, &["quip-transfer-status 000 6"]), OFFLINE);
         let overloaded = r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
-        assert!(failure(Provider::Anthropic, &[overloaded]).contains("overloaded"));
+        assert!(failure(Service::Anthropic, &[overloaded]).contains("overloaded"));
         let cut = [r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#, "quip-transfer-status 200 18"];
-        assert!(failure(Provider::OpenAi, &cut).contains("broke off"));
+        assert!(failure(Service::Compatible, &cut).contains("broke off"));
     }
 
     #[test]

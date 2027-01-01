@@ -1,7 +1,8 @@
 //! User actions: suggestions, submitting input and running commands.
 use super::*;
 use crate::commands::{self, Row};
-use crate::{api_key, calc, config, help, shell, system};
+use crate::config::Provider;
+use crate::{api_key, calc, config, shell, system};
 
 /// Time for the hide animation to finish, so that the bar isn't in a screenshot.
 const HIDE_ANIMATION_TIME: Duration = Duration::from_millis(350);
@@ -270,8 +271,13 @@ impl App {
 
     /// Shows the built-in guide. Works offline.
     fn show_guide(&self) {
-        self.begin_entry(Mode::Control, "help", false);
-        self.card.transcript().push(help::GUIDE);
+        self.show_instructions("help", help::GUIDE);
+    }
+
+    /// Shows a longer text that stays until the user closes it.
+    pub(super) fn show_instructions(&self, title: &str, text: &str) {
+        self.begin_entry(Mode::Control, title, false);
+        self.card.transcript().push(text);
         self.card.transcript().finish("");
         self.card.content_changed(false);
     }
@@ -326,13 +332,20 @@ impl App {
 
     pub(super) fn ask(self: &Rc<Self>, request: Request) {
         self.begin_entry(request.mode, &request.display_text, false);
+        if let Some(instructions) = help::setup_instructions() {
+            self.last_request.replace(Some(request)); // for `:retry`
+            self.card.transcript().push(&instructions);
+            self.card.transcript().finish("");
+            self.card.content_changed(false);
+            return;
+        }
         self.stopped.set(false);
         self.pending_reply.replace(request.allow_actions.then(String::new));
         self.request_started.set(Instant::now());
         let main = request.profile == Profile::Normal;
         // The settings may have changed during an answer. What was said to one AI must not reach another.
-        let provider = config::get().provider;
-        if self.conversation_provider.replace(provider) != provider {
+        let recipient = config::get().recipient();
+        if self.conversation_recipient.replace(recipient.clone()) != recipient {
             self.conversation.take();
         }
         if !self.assistant.is_running() {
@@ -404,7 +417,7 @@ impl App {
                 self.new_conversation();
                 self.prepare();
             }
-            "web" if !config::get().provider.can_search_web() => {
+            "web" if !config::get().can_search_web() && help::setup_instructions().is_none() => {
                 self.show_result(mode, line, Err("This AI can't search the web. ?words opens a search in the browser.".into()));
             }
             "web" | "deep" => {
@@ -494,40 +507,36 @@ impl App {
             return;
         }
         let Some(provider) = Provider::from_name(&name.to_lowercase()) else {
-            return self.show_result(Mode::Control, line, Err("I know claude, anthropic, openai and local.".into()));
+            return self.show_result(Mode::Control, line, Err("I know api, claude and local.".into()));
         };
-        let previous = config::get().provider;
+        let previous = config::get().recipient();
         if let Err(why) = config::set_provider(provider, (!model.is_empty()).then_some(model)) {
             return self.show_result(Mode::Control, line, Err(why));
         }
         let _ = config::load();
-        if provider != previous {
+        if config::get().recipient() != previous {
             // The next AI must not receive what was said to the previous one.
             self.new_conversation();
         }
         self.apply_settings();
         let model = config::get().active_model(false).to_string();
-        let next = if provider.needs_key() && api_key::load(provider).is_none() {
-            "Now copy your API key and type `:key`."
-        } else if provider == Provider::OpenAi && model.is_empty() {
-            "Now choose a model by its exact name: `:ai openai NAME`."
-        } else {
-            return self.show_result(Mode::Control, line, Ok(format!("{} {model}", provider.name()).trim().into()));
-        };
-        self.begin_entry(Mode::Control, line, false);
-        self.card.transcript().push(next);
-        self.card.transcript().finish(provider.name());
-        self.card.content_changed(false);
+        match help::setup_instructions() {
+            Some(instructions) => self.show_instructions(line, &instructions),
+            None => self.show_result(Mode::Control, line, Ok(format!("{} {model}", provider.name()).trim().into())),
+        }
     }
 
     /// Saves the API key from the clipboard, so that it never appears on the screen, or deletes it.
     fn change_api_key(self: &Rc<Self>, rest: &str) {
-        let provider = config::get().provider;
+        let config = config::get();
         // What was typed isn't repeated, because it may be a key.
         let show = |outcome| self.show_result(Mode::Control, "key", outcome);
-        if !provider.needs_key() {
+        if config.provider != Provider::Api {
+            return show(Err("This AI needs no key. To use one, type :ai api first.".into()));
+        }
+        if config.api.url.is_empty() {
             return show(Err(
-                "This AI needs no key. First choose who the key is for: :ai anthropic or :ai openai.".into()
+                "First say which service the key is for: type :config and fill in url under [api].".into()
             ));
         }
         match rest {
@@ -535,11 +544,17 @@ impl App {
                 let app = self.clone();
                 glib::spawn_future_local(async move {
                     let text = app.window.clipboard().read_text_future().await.ok().flatten().unwrap_or_default();
-                    let outcome = api_key::save(provider, &text).map(|()| format!("key for {} saved", provider.name()));
-                    app.show_result(Mode::Control, "key", outcome);
+                    let outcome = api_key::save(&config.api, &text);
+                    match help::setup_instructions().filter(|_| outcome.is_ok()) {
+                        Some(instructions) => app.show_instructions("key", &instructions),
+                        None => {
+                            let saved = format!("key for {} saved", config.api.host());
+                            app.show_result(Mode::Control, "key", outcome.map(|()| saved));
+                        }
+                    }
                 });
             }
-            "delete" if api_key::delete(provider) => show(Ok("key deleted".into())),
+            "delete" if api_key::delete(&config.api) => show(Ok("key deleted".into())),
             "delete" => show(Err("There is no saved key.".into())),
             _ => show(Err("Don't type the key here. Copy it, then type only :key.".into())),
         }

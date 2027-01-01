@@ -3,6 +3,7 @@
 //! Claude Code runs as one subprocess per conversation. It gets no tools (except web search for [`Profile::Web`]) and
 //! ignores the user's Claude Code settings. For the APIs, the conversation is kept here and every question is a request
 //! of its own, see [`api`](crate::api).
+use crate::api::Service;
 use crate::config::Provider;
 use crate::{api, api_key, config, help, line_reader};
 use gtk4::glib::{self, ControlFlow};
@@ -57,8 +58,9 @@ struct Chat {
 
 pub struct Assistant {
     pub profile: Profile,
-    /// Who the current conversation is with.
     provider: Cell<Provider>,
+    /// Who the current conversation is with.
+    recipient: RefCell<String>,
     process: RefCell<Option<Process>>,
     chat: RefCell<Chat>,
     busy: Cell<bool>,
@@ -72,7 +74,8 @@ impl Assistant {
     pub fn new(profile: Profile, on_event: impl Fn(Event) + 'static) -> Rc<Self> {
         Rc::new(Self {
             profile,
-            provider: Cell::new(Provider::Claude),
+            provider: Cell::new(config::get().provider),
+            recipient: RefCell::new(config::get().recipient()),
             process: RefCell::default(),
             chat: RefCell::default(),
             busy: Cell::new(false),
@@ -103,10 +106,11 @@ impl Assistant {
     /// Starts Claude Code if it is used and isn't running. Doing this before the first question reduces its latency.
     pub fn start(self: &Rc<Self>) -> std::io::Result<()> {
         let provider = config::get().provider;
-        if provider != self.provider.get() {
+        let recipient = config::get().recipient();
+        if self.recipient.replace(recipient.clone()) != recipient {
             self.shutdown();
-            self.provider.set(provider);
         }
+        self.provider.set(provider);
         if provider != Provider::Claude || self.process.borrow().is_some() {
             return Ok(());
         }
@@ -225,13 +229,12 @@ impl Assistant {
                 chat.model = wanted.into();
             }
         }
-        let provider = self.provider.get();
         if !self.chat.borrow().model.is_empty() {
             self.request_answer();
-        } else if provider == Provider::Local {
+        } else if self.provider.get() == Provider::Local {
             self.find_local_model();
         } else {
-            self.finish(Event::Failed("Choose a model first, by its exact name: :ai openai NAME".into()));
+            self.finish(Event::Failed("Choose a model first, by its exact name: :ai api NAME".into()));
         }
     }
 
@@ -243,7 +246,7 @@ impl Assistant {
                 list += line;
                 return false;
             };
-            let reply = api::Reply::new(Provider::Local);
+            let reply = api::Reply::new(Service::Local);
             me.end_transfer();
             if status.exit != 0 {
                 me.finish(Event::Failed(reply.unreachable()));
@@ -260,29 +263,31 @@ impl Assistant {
     }
 
     fn request_answer(self: &Rc<Self>) {
-        let provider = self.provider.get();
         let config = config::get();
-        let key = api_key::load(provider);
-        if provider.needs_key() && key.is_none() {
+        let service = Service::of(&config);
+        let key = api_key::load(&config.api).filter(|_| service != Service::Local);
+        if service != Service::Local && key.is_none() {
             return self
                 .finish(Event::Failed("There is no API key yet. Copy yours, then type :key to save it.".into()));
         }
         let system = help::system_prompt();
         let request = {
             let chat = self.chat.borrow();
-            match provider {
-                Provider::Anthropic => api::anthropic_request(
+            match service {
+                Service::Anthropic => api::anthropic_request(
                     key.as_deref().unwrap_or_default(),
                     &chat.model,
                     self.profile,
                     &system,
                     &chat.messages,
                 ),
-                Provider::Local => api::openai_request(None, &config.local, &chat.model, &system, &chat.messages),
-                _ => api::openai_request(key.as_deref(), &config.openai, &chat.model, &system, &chat.messages),
+                Service::Local => api::openai_request(None, &config.local, &chat.model, &system, &chat.messages),
+                Service::Compatible => {
+                    api::openai_request(key.as_deref(), &config.api, &chat.model, &system, &chat.messages)
+                }
             }
         };
-        let mut reply = api::Reply::new(provider);
+        let mut reply = api::Reply::new(service);
         self.transfer(&request, move |me, line| {
             let Some(event) = reply.read(line) else { return false };
             match &event {
